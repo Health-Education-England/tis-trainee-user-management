@@ -22,7 +22,9 @@
 package uk.nhs.tis.trainee.usermanagement.repository;
 
 import com.mongodb.bulk.BulkWriteResult;
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import lombok.Builder;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 
@@ -52,6 +54,26 @@ public interface AccountDetailsRepositoryCustom {
    * @return The result of the bulk write operation.
    */
   BulkWriteResult bulkUpsertBySub(List<AccountDetailsUpsertRequest> upsertRequests);
+
+  /**
+   * Soft delete the active account details for the given sub. The account is marked as deleted,
+   * personal details (email and names) are removed and the sub and trainee ID are retained.
+   * Accounts which are already deleted are not modified.
+   *
+   * @param sub The sub of the account to soft delete.
+   * @return The soft deleted account details, empty if no active account was found.
+   */
+  Optional<AccountDetails> softDeleteBySub(String sub);
+
+  /**
+   * Soft delete all active account details that were last modified before the given timestamp.
+   * The accounts are marked as deleted, personal details (email and names) are removed and the sub
+   * and trainee ID are retained.
+   *
+   * @param timestamp The timestamp to compare against.
+   * @return The number of account details soft deleted.
+   */
+  long softDeleteByLastModifiedBefore(Instant timestamp);
 
   /**
    * Record representing the request to upsert account details.

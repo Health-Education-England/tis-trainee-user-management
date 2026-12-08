@@ -34,8 +34,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.client.result.UpdateResult;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeEach;
@@ -419,5 +422,116 @@ class AccountDetailsRepositoryImplTest {
       verify(mongoOperations, never()).updateMulti(any(Query.class), any(Update.class),
           eq(AccountDetails.class));
     }
+  }
+
+  @Nested
+  class SoftDeleteBySub {
+
+    @Test
+    void shouldSoftDeleteActiveAccountBySub() {
+      repository.softDeleteBySub(SUB);
+
+      ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.captor();
+      ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.captor();
+      ArgumentCaptor<FindAndModifyOptions> optionsCaptor = ArgumentCaptor.captor();
+      verify(mongoOperations).findAndModify(queryCaptor.capture(), updateCaptor.capture(),
+          optionsCaptor.capture(), eq(AccountDetails.class));
+
+      Document query = queryCaptor.getValue().getQueryObject();
+      assertThat("Unexpected query keys.", query.keySet(), containsInAnyOrder("sub", "deleted"));
+      assertThat("Unexpected query sub.", query.get("sub"), is(SUB));
+
+      Document deletedCondition = query.get("deleted", Document.class);
+      assertThat("Unexpected deleted condition keys.", deletedCondition.keySet(),
+          containsInAnyOrder("$ne"));
+      assertThat("Unexpected deleted condition.", deletedCondition.get("$ne"), is(true));
+
+      FindAndModifyOptions options = optionsCaptor.getValue();
+      assertThat("Unexpected upsert option.", options.isUpsert(), is(false));
+      assertThat("Expected returnNew option.", options.isReturnNew(), is(true));
+
+      assertSoftDeleteUpdate(updateCaptor.getValue());
+    }
+
+    @Test
+    void shouldReturnSoftDeletedAccountWhenFound() {
+      AccountDetails account = AccountDetails.builder().sub(SUB).deleted(true).build();
+      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(account);
+
+      Optional<AccountDetails> result = repository.softDeleteBySub(SUB);
+
+      assertThat("Unexpected result presence.", result.isPresent(), is(true));
+      assertThat("Unexpected result.", result.get(), is(account));
+    }
+
+    @Test
+    void shouldReturnEmptyWhenActiveAccountNotFound() {
+      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(null);
+
+      Optional<AccountDetails> result = repository.softDeleteBySub(SUB);
+
+      assertThat("Unexpected result presence.", result.isPresent(), is(false));
+    }
+  }
+
+  @Nested
+  class SoftDeleteByLastModifiedBefore {
+
+    @Test
+    void shouldSoftDeleteActiveAccountsLastModifiedBeforeTimestamp() {
+      UpdateResult updateResult = mock(UpdateResult.class);
+      when(updateResult.getModifiedCount()).thenReturn(3L);
+      when(mongoOperations.updateMulti(any(Query.class), any(Update.class),
+          eq(AccountDetails.class))).thenReturn(updateResult);
+
+      Instant timestamp = Instant.now();
+      long count = repository.softDeleteByLastModifiedBefore(timestamp);
+
+      assertThat("Unexpected soft deleted count.", count, is(3L));
+
+      ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.captor();
+      ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.captor();
+      verify(mongoOperations).updateMulti(queryCaptor.capture(), updateCaptor.capture(),
+          eq(AccountDetails.class));
+
+      Document query = queryCaptor.getValue().getQueryObject();
+      assertThat("Unexpected query keys.", query.keySet(),
+          containsInAnyOrder("deleted", "lastModified"));
+
+      Document deletedCondition = query.get("deleted", Document.class);
+      assertThat("Unexpected deleted condition keys.", deletedCondition.keySet(),
+          containsInAnyOrder("$ne"));
+      assertThat("Unexpected deleted condition.", deletedCondition.get("$ne"), is(true));
+
+      Document lastModifiedCondition = query.get("lastModified", Document.class);
+      assertThat("Unexpected lastModified condition keys.", lastModifiedCondition.keySet(),
+          containsInAnyOrder("$lt"));
+      assertThat("Unexpected lastModified condition.", lastModifiedCondition.get("$lt"),
+          is(timestamp));
+
+      assertSoftDeleteUpdate(updateCaptor.getValue());
+    }
+  }
+
+  /**
+   * Assert that the given update marks the account as deleted and removes personal details.
+   *
+   * @param update The update to verify.
+   */
+  private static void assertSoftDeleteUpdate(Update update) {
+    Document updateObject = update.getUpdateObject();
+    assertThat("Unexpected update keys.", updateObject.keySet(),
+        containsInAnyOrder("$set", "$unset"));
+
+    Document set = updateObject.get("$set", Document.class);
+    assertThat("Unexpected set keys.", set.keySet(), containsInAnyOrder("deleted", "lastModified"));
+    assertThat("Unexpected deleted flag.", set.get("deleted"), is(true));
+    assertThat("Unexpected lastModified.", set.get("lastModified"), notNullValue());
+
+    Document unset = updateObject.get("$unset", Document.class);
+    assertThat("Unexpected unset keys.", unset.keySet(),
+        containsInAnyOrder("email", "forename", "surname"));
   }
 }

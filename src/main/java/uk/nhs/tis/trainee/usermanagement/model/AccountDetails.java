@@ -39,6 +39,8 @@ import org.springframework.data.mongodb.core.mapping.Document;
  * @param traineeId    The ID of the trainee associated with the user account.
  * @param forename     The forename of the user associated with the account.
  * @param surname      The surname of the user associated with the account.
+ * @param deleted      Whether the account has been deleted, deleted accounts are retained for a
+ *                     limited time with personal details (email and names) removed.
  * @param lastModified The timestamp of the last modification to the account.
  */
 @Document("AccountDetails")
@@ -65,8 +67,20 @@ public record AccountDetails(
     @With
     String surname,
 
+    @With
+    Boolean deleted,
+
     @Indexed
     @LastModifiedDate
     Instant lastModified) implements UuidIdentifiedEntity {
 
+  /**
+   * Compact constructor, defaulting the deleted flag to false when absent so that existing records
+   * without the field are treated as active.
+   */
+  public AccountDetails {
+    if (deleted == null) {
+      deleted = false;
+    }
+  }
 }

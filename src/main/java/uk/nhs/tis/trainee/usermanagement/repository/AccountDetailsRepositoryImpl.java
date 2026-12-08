@@ -22,8 +22,10 @@
 package uk.nhs.tis.trainee.usermanagement.repository;
 
 import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.client.result.UpdateResult;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -46,6 +48,7 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
   private static final String TRAINEE_ID_FIELD = "traineeId";
   private static final String FORENAME_FIELD = "forename";
   private static final String SURNAME_FIELD = "surname";
+  private static final String DELETED_FIELD = "deleted";
   private static final String LAST_MODIFIED_FIELD = "lastModified";
   private static final String CLASS_FIELD = "_class";
 
@@ -107,6 +110,41 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
       bulkOps.upsert(query, buildUpsertUpdate(request));
     });
     return bulkOps.execute();
+  }
+
+  @Override
+  public Optional<AccountDetails> softDeleteBySub(String sub) {
+    Query query = Query.query(Criteria
+        .where(SUB_FIELD).is(sub)
+        .and(DELETED_FIELD).ne(true));
+    AccountDetails account = mongoOperations.findAndModify(query, buildSoftDeleteUpdate(),
+        FindAndModifyOptions.options().returnNew(true), AccountDetails.class);
+    return Optional.ofNullable(account);
+  }
+
+  @Override
+  public long softDeleteByLastModifiedBefore(Instant timestamp) {
+    Query query = Query.query(Criteria
+        .where(DELETED_FIELD).ne(true)
+        .and(LAST_MODIFIED_FIELD).lt(timestamp));
+    UpdateResult result = mongoOperations.updateMulti(query, buildSoftDeleteUpdate(),
+        AccountDetails.class);
+    return result.getModifiedCount();
+  }
+
+  /**
+   * Build the update document for a soft delete, marking the account as deleted and removing
+   * personal details while retaining the sub and trainee ID.
+   *
+   * @return The populated {@link Update}.
+   */
+  private Update buildSoftDeleteUpdate() {
+    return new Update()
+        .set(DELETED_FIELD, true)
+        .set(LAST_MODIFIED_FIELD, Instant.now())
+        .unset(EMAIL_FIELD)
+        .unset(FORENAME_FIELD)
+        .unset(SURNAME_FIELD);
   }
 
   /**

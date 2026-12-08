@@ -1,0 +1,169 @@
+/*
+ * The MIT License (MIT)
+ *
+ * Copyright 2026 Crown Copyright (Health Education England)
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ * associated documentation files (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ * sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or
+ * substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ * NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+package uk.nhs.tis.trainee.usermanagement.event;
+
+import static org.awaitility.Awaitility.await;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.Mockito.verify;
+import static org.testcontainers.containers.localstack.LocalStackContainer.Service.SQS;
+
+import io.awspring.cloud.sqs.operations.SqsTemplate;
+import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.UUID;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.testcontainers.containers.MongoDBContainer;
+import org.testcontainers.containers.localstack.LocalStackContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
+import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
+import uk.nhs.tis.trainee.usermanagement.service.CognitoService;
+import uk.nhs.tis.trainee.usermanagement.service.EventPublishService;
+
+@SpringBootTest
+@ActiveProfiles("test")
+@Testcontainers
+class CognitoEventListenerIntegrationTest {
+
+  private static final String COGNITO_EVENTS_QUEUE = UUID.randomUUID().toString();
+
+  private static final String SUB = UUID.randomUUID().toString();
+  private static final String TRAINEE_ID = UUID.randomUUID().toString();
+  private static final String EMAIL = "deleted@example.com";
+
+  @Container
+  @ServiceConnection
+  private static final MongoDBContainer mongoDBContainer = new MongoDBContainer(
+      DockerImageNames.MONGO);
+
+  @Container
+  private static final LocalStackContainer localstack = new LocalStackContainer(
+      DockerImageNames.LOCALSTACK)
+      .withServices(SQS);
+
+  @DynamicPropertySource
+  private static void overrideProperties(DynamicPropertyRegistry registry) {
+    registry.add("application.aws.sqs.cognito-events", () -> COGNITO_EVENTS_QUEUE);
+
+    registry.add("spring.cloud.aws.region.static", localstack::getRegion);
+    registry.add("spring.cloud.aws.credentials.access-key", localstack::getAccessKey);
+    registry.add("spring.cloud.aws.credentials.secret-key", localstack::getSecretKey);
+    registry.add("spring.cloud.aws.sqs.endpoint",
+        () -> localstack.getEndpointOverride(SQS).toString());
+    registry.add("spring.cloud.aws.sqs.enabled", () -> true);
+  }
+
+  @BeforeAll
+  static void setUpBeforeAll() throws IOException, InterruptedException {
+    localstack.execInContainer("awslocal sqs create-queue --queue-name", COGNITO_EVENTS_QUEUE);
+  }
+
+  @Autowired
+  private MongoTemplate mongoTemplate;
+
+  @Autowired
+  private SqsTemplate sqsTemplate;
+
+  @MockitoBean
+  private CognitoService cognitoService;
+
+  @MockitoBean
+  private EventPublishService eventPublishService;
+
+  @AfterEach
+  void cleanUp() {
+    mongoTemplate.findAllAndRemove(new Query(), AccountDetails.class);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
+  void shouldSoftDeleteAccountAndPublishDeleteWhenDeleteEventReceived(String eventName) {
+    AccountDetails account = mongoTemplate.insert(AccountDetails.builder()
+        .sub(SUB)
+        .email(EMAIL)
+        .traineeId(TRAINEE_ID)
+        .forename("Anthony")
+        .surname("Gilliam")
+        .build());
+    Instant past = Instant.now().minus(Duration.ofMinutes(1)).truncatedTo(ChronoUnit.MILLIS);
+    mongoTemplate.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
+        Update.update("lastModified", past), AccountDetails.class);
+
+    String message = """
+        {
+          "id": "%s",
+          "detail": {
+            "eventName": "%s",
+            "eventTime": "%s",
+            "additionalEventData": {
+              "sub": "%s"
+            }
+          }
+        }
+        """.formatted(UUID.randomUUID(), eventName, Instant.now(), SUB);
+
+    sqsTemplate.send(COGNITO_EVENTS_QUEUE, message);
+
+    Query query = Query.query(Criteria.where("sub").is(SUB));
+
+    await()
+        .pollInterval(Duration.ofSeconds(2))
+        .atMost(Duration.ofSeconds(10))
+        .ignoreExceptions()
+        .untilAsserted(() -> {
+          AccountDetails found = mongoTemplate.findOne(query, AccountDetails.class);
+          assertThat("Expected account details to be retained.", found, notNullValue());
+          assertThat("Unexpected id.", found.id(), is(account.id()));
+          assertThat("Unexpected deleted flag.", found.deleted(), is(true));
+          assertThat("Unexpected sub.", found.sub(), is(SUB));
+          assertThat("Unexpected trainee ID.", found.traineeId(), is(TRAINEE_ID));
+          assertThat("Unexpected email.", found.email(), nullValue());
+          assertThat("Unexpected forename.", found.forename(), nullValue());
+          assertThat("Unexpected surname.", found.surname(), nullValue());
+          assertThat("lastModified should be updated.", found.lastModified().isAfter(past),
+              is(true));
+
+          verify(eventPublishService).publishAccountDeleteEvent(account.id());
+        });
+  }
+}
+

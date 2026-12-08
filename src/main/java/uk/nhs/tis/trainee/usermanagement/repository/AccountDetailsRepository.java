@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 import org.springframework.data.mongodb.repository.MongoRepository;
+import org.springframework.data.mongodb.repository.Query;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 
 /**
@@ -44,12 +45,13 @@ public interface AccountDetailsRepository extends MongoRepository<AccountDetails
   Stream<AccountDetails> findAllBy();
 
   /**
-   * Find all account details for a given trainee ID.
+   * Find all active (not deleted) account details for a given trainee ID.
    *
    * @param traineeId The trainee ID to find account details for.
-   * @return A set of account details for the given trainee ID.
+   * @return A set of active account details for the given trainee ID.
    */
-  Set<AccountDetails> findAllByTraineeId(String traineeId);
+  @Query("{ 'traineeId': ?0, 'deleted': { $ne: true } }")
+  Set<AccountDetails> findAllActiveByTraineeId(String traineeId);
 
   /**
    * Find account details for a given email but not the same sub.
@@ -69,19 +71,13 @@ public interface AccountDetailsRepository extends MongoRepository<AccountDetails
   Optional<AccountDetails> findBySub(String sub);
 
   /**
-   * Delete account details for a given sub.
-   *
-   * @param sub The sub of the account to delete.
-   */
-  void deleteBySub(String sub);
-
-  /**
-   * Delete account details that were last modified before the given timestamp.
+   * Permanently delete soft deleted account details that were last modified before the given
+   * timestamp.
    *
    * @param timestamp The timestamp to compare against.
    * @return The number of account details deleted.
    */
-  long deleteByLastModifiedBefore(Instant timestamp);
+  long deleteByDeletedIsTrueAndLastModifiedBefore(Instant timestamp);
 
   /**
    * Find all account details with lastModified timestamp later than startDate.
