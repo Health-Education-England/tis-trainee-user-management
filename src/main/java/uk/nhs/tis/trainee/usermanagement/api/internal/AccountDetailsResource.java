@@ -48,7 +48,8 @@ public class AccountDetailsResource {
    * Reconcile the account details in the database with the current state of Cognito. This will get
    * all Cognito users and update the database with their details, creating new records for any
    * users that do not already exist in the database. Any accounts in the database that do not exist
-   * in Cognito will be deleted.
+   * in Cognito will be deleted. Once reconciled, all accounts are published to downstream
+   * services.
    */
   @PostMapping("/jobs/reconcile")
   ResponseEntity<Void> reconcileAccountDetails() {

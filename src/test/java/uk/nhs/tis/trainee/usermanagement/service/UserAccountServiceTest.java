@@ -1032,6 +1032,101 @@ class UserAccountServiceTest {
     verify(accountDetailsRepository, never()).deleteByLastModifiedBefore(any());
   }
 
+  @Test
+  void shouldPublishAllAccountsAfterReconcilingAccountDetails() {
+    UserType user1 = UserType.builder()
+        .attributes(
+            AttributeType.builder().name(ATTRIBUTE_USER_ID).value(USER_ID_1).build(),
+            AttributeType.builder().name(ATTRIBUTE_EMAIL).value(EMAIL).build(),
+            AttributeType.builder().name(ATTRIBUTE_TRAINEE_ID).value(TRAINEE_ID_1).build())
+        .build();
+    when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder()
+        .users(user1)
+        .build());
+
+    BulkWriteResult bulkWriteResult = mock(BulkWriteResult.class);
+    when(accountDetailsRepository.bulkUpsertBySub(any())).thenReturn(bulkWriteResult);
+    when(accountDetailsRepository.deleteByLastModifiedBefore(any())).thenReturn(0L);
+
+    AccountDetails account1 = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_1)
+        .email(EMAIL)
+        .traineeId(TRAINEE_ID_1)
+        .forename(FORENAMES_1)
+        .surname(SURNAME_1)
+        .build();
+    AccountDetails account2 = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_2)
+        .email("other@example.com")
+        .traineeId(TRAINEE_ID_2)
+        .forename(FORENAMES_2)
+        .surname(SURNAME_2)
+        .build();
+    when(accountDetailsRepository.findAllBy()).thenReturn(Stream.of(account1, account2));
+
+    service.reconcileAccountDetails();
+
+    verify(accountDetailsRepository, never()).findAllByLastModifiedGreaterThanEqual(any());
+
+    InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
+    inOrder.verify(accountDetailsRepository).bulkUpsertBySub(any());
+    inOrder.verify(accountDetailsRepository).deleteByLastModifiedBefore(any());
+    inOrder.verify(accountDetailsRepository).findAllBy();
+    inOrder.verify(eventPublishService).publishAccountUpdateEvent(account1.id(), account1.sub(),
+        account1.email(), account1.traineeId(), FORENAMES_1, SURNAME_1);
+    inOrder.verify(eventPublishService).publishAccountUpdateEvent(account2.id(), account2.sub(),
+        account2.email(), account2.traineeId(), FORENAMES_2, SURNAME_2);
+  }
+
+  @Test
+  void shouldNotPublishAccountsWhenListingUsersFailsReconcilingAccountDetails() {
+    when(cognitoService.listUsers(any(ListUsersRequest.class)))
+        .thenThrow(TooManyRequestsException.class);
+
+    assertThrows(TooManyRequestsException.class, () -> service.reconcileAccountDetails());
+
+    verify(accountDetailsRepository, never()).findAllBy();
+    verify(accountDetailsRepository, never()).findAllByLastModifiedGreaterThanEqual(any());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void shouldNotPublishAccountsWhenUpsertFailsReconcilingAccountDetails() {
+    UserType user1 = UserType.builder()
+        .attributes(
+            AttributeType.builder().name(ATTRIBUTE_USER_ID).value(USER_ID_1).build())
+        .build();
+    when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder()
+        .users(user1)
+        .build());
+    when(accountDetailsRepository.bulkUpsertBySub(any()))
+        .thenThrow(new RuntimeException("upsert error"));
+
+    assertThrows(RuntimeException.class, () -> service.reconcileAccountDetails());
+
+    verify(accountDetailsRepository, never()).findAllBy();
+    verify(accountDetailsRepository, never()).findAllByLastModifiedGreaterThanEqual(any());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void shouldNotPublishAccountsWhenDeleteFailsReconcilingAccountDetails() {
+    when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder().build());
+    when(accountDetailsRepository.deleteByLastModifiedBefore(any()))
+        .thenThrow(new RuntimeException("delete error"));
+
+    assertThrows(RuntimeException.class, () -> service.reconcileAccountDetails());
+
+    verify(accountDetailsRepository, never()).findAllBy();
+    verify(accountDetailsRepository, never()).findAllByLastModifiedGreaterThanEqual(any());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
   void shouldDeleteAccountWhenUserNotFoundDuringDeleteEvent(String apiName) {

@@ -489,6 +489,9 @@ public class UserAccountService {
    * all Cognito users and update the database with their details, creating new records for any
    * users that do not already exist in the database. Any accounts in the database that do not exist
    * in Cognito will be deleted.
+   *
+   * <p>Once reconciliation completes successfully, all accounts are published to downstream
+   * services. If reconciliation fails then publishing is skipped.
    */
   public void reconcileAccountDetails() {
     log.info("Reconciling account details with Cognito.");
@@ -537,6 +540,8 @@ public class UserAccountService {
         "Reconciliation of account details completed,"
             + "total time taken: {}s, modified: {}, inserted: {}, deleted: {}",
         Duration.between(startTime, Instant.now()).toSeconds(), modified, inserted, deleted);
+
+    publishAccountRefresh(null);
   }
 
   /**

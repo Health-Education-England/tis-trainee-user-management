@@ -24,16 +24,20 @@ package uk.nhs.tis.trainee.usermanagement.api.internal;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import jakarta.servlet.ServletException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,6 +60,7 @@ import software.amazon.awssdk.services.cognitoidentityprovider.CognitoIdentityPr
 import software.amazon.awssdk.services.cognitoidentityprovider.model.AttributeType;
 import software.amazon.awssdk.services.cognitoidentityprovider.model.ListUsersRequest;
 import software.amazon.awssdk.services.cognitoidentityprovider.model.ListUsersResponse;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.TooManyRequestsException;
 import software.amazon.awssdk.services.cognitoidentityprovider.model.UserType;
 import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
@@ -77,6 +82,9 @@ class AccountDetailsResourceIntegrationTest {
   private static final String EXISTING_TRAINEE_ID = "trainee-existing";
   private static final String NEW_TRAINEE_ID = "trainee-new";
   private static final String ORPHAN_TRAINEE_ID = "trainee-orphan";
+  private static final String BUFFERED_SUB = UUID.randomUUID().toString();
+  private static final String BUFFERED_EMAIL = "buffered.retained@example.com";
+  private static final String BUFFERED_TRAINEE_ID = "trainee-buffered";
 
   @Container
   @ServiceConnection
@@ -163,6 +171,102 @@ class AccountDetailsResourceIntegrationTest {
 
     assertThat("Expected orphaned account to be deleted.",
         accountDetailsRepository.findBySub(ORPHAN_SUB).isPresent(), is(false));
+  }
+
+  @Test
+  void shouldPublishAllAccountsAfterReconcilingAccountDetails() throws Exception {
+    ListUsersResponse cognitoResponse = ListUsersResponse.builder()
+        .users(
+            UserType.builder()
+                .attributes(
+                    AttributeType.builder().name("sub").value(EXISTING_SUB).build(),
+                    AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
+                    AttributeType.builder().name("custom:tisId").value(EXISTING_TRAINEE_ID).build(),
+                    AttributeType.builder().name("given_name").value("Existing").build(),
+                    AttributeType.builder().name("family_name").value("Trainee").build())
+                .build(),
+            UserType.builder()
+                .attributes(
+                    AttributeType.builder().name("sub").value(NEW_SUB).build(),
+                    AttributeType.builder().name("email").value(NEW_EMAIL).build(),
+                    AttributeType.builder().name("custom:tisId").value(NEW_TRAINEE_ID).build())
+                .build())
+        .build();
+    when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenReturn(cognitoResponse);
+
+    Instant oldLastModified = Instant.now().minus(Duration.ofMinutes(10));
+    mongoTemplate.insert(AccountDetails.builder()
+        .sub(EXISTING_SUB)
+        .email("stale@example.com")
+        .traineeId("stale-trainee")
+        .build());
+    mongoTemplate.updateFirst(Query.query(Criteria.where("sub").is(EXISTING_SUB)),
+        new Update().set("lastModified", oldLastModified), AccountDetails.class);
+
+    final AccountDetails orphanAccount = mongoTemplate.insert(AccountDetails.builder()
+        .sub(ORPHAN_SUB)
+        .email(ORPHAN_EMAIL)
+        .traineeId(ORPHAN_TRAINEE_ID)
+        .build());
+    mongoTemplate.updateFirst(Query.query(Criteria.where("sub").is(ORPHAN_SUB)),
+        new Update().set("lastModified", oldLastModified), AccountDetails.class);
+
+    // Not in Cognito, but within the deletion buffer so retained without being modified.
+    Instant bufferedLastModified = Instant.now().minus(Duration.ofMinutes(2));
+    mongoTemplate.insert(AccountDetails.builder()
+        .sub(BUFFERED_SUB)
+        .email(BUFFERED_EMAIL)
+        .traineeId(BUFFERED_TRAINEE_ID)
+        .build());
+    mongoTemplate.updateFirst(Query.query(Criteria.where("sub").is(BUFFERED_SUB)),
+        new Update().set("lastModified", bufferedLastModified), AccountDetails.class);
+
+    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
+        .andExpect(status().isNoContent());
+
+    List<AccountDetails> accounts = accountDetailsRepository.findAll();
+    assertThat("Unexpected account details count after reconciliation.", accounts.size(), is(3));
+
+    for (AccountDetails account : accounts) {
+      verify(eventPublishService).publishAccountUpdateEvent(account.id(), account.sub(),
+          account.email(), account.traineeId(), account.forename(), account.surname());
+    }
+
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(eq(orphanAccount.id()), any(), any(), any(), any(), any());
+    verify(eventPublishService, times(3))
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void shouldNotPublishAccountsWhenReconcilingAccountDetailsFails() {
+    ListUsersResponse cognitoResponse = ListUsersResponse.builder()
+        .users(
+            UserType.builder()
+                .attributes(
+                    AttributeType.builder().name("sub").value(NEW_SUB).build(),
+                    AttributeType.builder().name("email").value(NEW_EMAIL).build(),
+                    AttributeType.builder().name("custom:tisId").value(NEW_TRAINEE_ID).build())
+                .build())
+        .paginationToken("tokenforpage2")
+        .build();
+    when(cognitoClient.listUsers(any(ListUsersRequest.class)))
+        .thenReturn(cognitoResponse)
+        .thenThrow(TooManyRequestsException.builder().message("Rate exceeded").build());
+
+    mongoTemplate.insert(AccountDetails.builder()
+        .sub(EXISTING_SUB)
+        .email(EXISTING_EMAIL)
+        .traineeId(EXISTING_TRAINEE_ID)
+        .build());
+
+    assertThrows(ServletException.class,
+        () -> mockMvc.perform(post("/api/internal/account-details/jobs/reconcile")));
+
+    assertThat("Expected partially reconciled account to be inserted.",
+        accountDetailsRepository.findBySub(NEW_SUB).isPresent(), is(true));
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
   }
 
   @Test
