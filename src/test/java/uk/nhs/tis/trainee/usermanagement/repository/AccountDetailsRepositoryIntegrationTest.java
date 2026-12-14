@@ -293,7 +293,10 @@ class AccountDetailsRepositoryIntegrationTest {
           .sub(SUB)
           .build());
       final UUID id = inserted.id();
-      final Instant lastModified = inserted.lastModified();
+      final Instant lastModified = Instant.now().minus(Duration.ofMinutes(1))
+          .truncatedTo(ChronoUnit.MILLIS);
+      template.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
+          Update.update("lastModified", lastModified), AccountDetails.class);
 
       AccountDetailsUpsertRequest request = AccountDetailsUpsertRequest.builder()
           .sub(SUB)
@@ -449,6 +452,44 @@ class AccountDetailsRepositoryIntegrationTest {
       AccountDetails storedRecent = repository.findById(recent.id()).orElseThrow();
       assertThat("Unexpected deleted flag.", storedRecent.deleted(), is(false));
       assertThat("Unexpected email.", storedRecent.email(), is("recent@example.com"));
+    }
+
+    @Test
+    void shouldRemovePersonalDetailsOnlyFromDeletedAccounts() {
+      Instant past = Instant.now().minus(Duration.ofDays(1)).truncatedTo(ChronoUnit.MILLIS);
+
+      // Deleted account re-populated by an upsert that raced the deletion.
+      final AccountDetails restored = template.insert(AccountDetails.builder()
+          .sub("restored").email(EMAIL).traineeId(TRAINEE_ID).forename("F").surname("S")
+          .deleted(true).build());
+      final AccountDetails clean = template.insert(AccountDetails.builder()
+          .sub("clean").traineeId(TRAINEE_ID).deleted(true).build());
+      final AccountDetails active = template.insert(AccountDetails.builder()
+          .sub("active").email("active@example.com").forename("A").surname("B").build());
+      template.updateMulti(new Query(), Update.update("lastModified", past),
+          AccountDetails.class);
+
+      long count = repository.removeDeletedPersonalDetails();
+
+      assertThat("Unexpected cleaned count.", count, is(1L));
+
+      AccountDetails storedRestored = repository.findById(restored.id()).orElseThrow();
+      assertThat("Unexpected deleted flag.", storedRestored.deleted(), is(true));
+      assertThat("Unexpected sub.", storedRestored.sub(), is("restored"));
+      assertThat("Unexpected trainee ID.", storedRestored.traineeId(), is(TRAINEE_ID));
+      assertThat("Unexpected email.", storedRestored.email(), nullValue());
+      assertThat("Unexpected forename.", storedRestored.forename(), nullValue());
+      assertThat("Unexpected surname.", storedRestored.surname(), nullValue());
+      assertThat("lastModified should not be updated.", storedRestored.lastModified(),
+          is(past));
+
+      assertThat("Expected clean deleted account to be unchanged.",
+          repository.findById(clean.id()).orElseThrow().lastModified(), is(past));
+
+      AccountDetails storedActive = repository.findById(active.id()).orElseThrow();
+      assertThat("Unexpected active email.", storedActive.email(), is("active@example.com"));
+      assertThat("Unexpected active forename.", storedActive.forename(), is("A"));
+      assertThat("Unexpected active surname.", storedActive.surname(), is("B"));
     }
 
     @Test

@@ -132,6 +132,17 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
     return result.getModifiedCount();
   }
 
+  @Override
+  public long removeDeletedPersonalDetails() {
+    Query query = Query.query(Criteria.where(DELETED_FIELD).is(true).orOperator(
+        Criteria.where(EMAIL_FIELD).exists(true),
+        Criteria.where(FORENAME_FIELD).exists(true),
+        Criteria.where(SURNAME_FIELD).exists(true)));
+    UpdateResult result = mongoOperations.updateMulti(query,
+        unsetPersonalDetails(new Update()), AccountDetails.class);
+    return result.getModifiedCount();
+  }
+
   /**
    * Build the update document for a soft delete, marking the account as deleted and removing
    * personal details while retaining the sub and trainee ID.
@@ -139,9 +150,19 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @return The populated {@link Update}.
    */
   private Update buildSoftDeleteUpdate() {
-    return new Update()
+    return unsetPersonalDetails(new Update()
         .set(DELETED_FIELD, true)
-        .set(LAST_MODIFIED_FIELD, Instant.now())
+        .set(LAST_MODIFIED_FIELD, Instant.now()));
+  }
+
+  /**
+   * Add the removal of personal details (email and names) to the given update.
+   *
+   * @param update The update to modify.
+   * @return The modified {@link Update}.
+   */
+  private Update unsetPersonalDetails(Update update) {
+    return update
         .unset(EMAIL_FIELD)
         .unset(FORENAME_FIELD)
         .unset(SURNAME_FIELD);

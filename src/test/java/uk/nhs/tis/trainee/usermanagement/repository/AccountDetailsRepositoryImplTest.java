@@ -515,6 +515,41 @@ class AccountDetailsRepositoryImplTest {
     }
   }
 
+  @Nested
+  class RemoveDeletedPersonalDetails {
+
+    @Test
+    void shouldRemovePersonalDetailsFromDeletedAccountsWithoutChangingLastModified() {
+      UpdateResult updateResult = mock(UpdateResult.class);
+      when(updateResult.getModifiedCount()).thenReturn(2L);
+      when(mongoOperations.updateMulti(any(Query.class), any(Update.class),
+          eq(AccountDetails.class))).thenReturn(updateResult);
+
+      long count = repository.removeDeletedPersonalDetails();
+
+      assertThat("Unexpected cleaned count.", count, is(2L));
+
+      ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.captor();
+      ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.captor();
+      verify(mongoOperations).updateMulti(queryCaptor.capture(), updateCaptor.capture(),
+          eq(AccountDetails.class));
+
+      Document query = queryCaptor.getValue().getQueryObject();
+      assertThat("Unexpected query keys.", query.keySet(), containsInAnyOrder("deleted", "$or"));
+      assertThat("Unexpected deleted condition.", query.get("deleted"), is(true));
+      assertThat("Unexpected personal details conditions.", query.getList("$or", Document.class),
+          containsInAnyOrder(
+              new Document("email", new Document("$exists", true)),
+              new Document("forename", new Document("$exists", true)),
+              new Document("surname", new Document("$exists", true))));
+
+      Document update = updateCaptor.getValue().getUpdateObject();
+      assertThat("Unexpected update keys.", update.keySet(), containsInAnyOrder("$unset"));
+      assertThat("Unexpected unset keys.", update.get("$unset", Document.class).keySet(),
+          containsInAnyOrder("email", "forename", "surname"));
+    }
+  }
+
   /**
    * Assert that the given update marks the account as deleted and removes personal details.
    *

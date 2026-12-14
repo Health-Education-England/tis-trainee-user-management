@@ -76,6 +76,15 @@ public interface AccountDetailsRepositoryCustom {
   long softDeleteByLastModifiedBefore(Instant timestamp);
 
   /**
+   * Remove any personal details (email and names) from soft deleted account details, for example
+   * where an upsert re-populated an account that was deleted during reconciliation. The last
+   * modified date is not changed, so the retention period is unaffected.
+   *
+   * @return The number of soft deleted account details modified.
+   */
+  long removeDeletedPersonalDetails();
+
+  /**
    * Record representing the request to upsert account details.
    *
    * @param sub       The user's subject identifier.

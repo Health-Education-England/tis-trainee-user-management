@@ -495,7 +495,8 @@ public class UserAccountService {
    * Reconcile the account details in the database with the current state of Cognito. This will get
    * all Cognito users and update the database with their details, creating new records for any
    * users that do not already exist in the database. Any active accounts in the database that do
-   * not exist in Cognito will be soft deleted.
+   * not exist in Cognito will be soft deleted, and any personal details on soft deleted accounts
+   * (e.g. restored by an upsert racing a deletion) are removed.
    *
    * <p>Once reconciliation completes successfully, all accounts are published to downstream
    * services, including deletions. Soft deleted accounts which were last modified more than six
@@ -545,10 +546,15 @@ public class UserAccountService {
     long softDeleted = accountDetailsRepository.softDeleteByLastModifiedBefore(
         startTime.minus(RECONCILE_BUFFER));
 
+    // Accounts deleted while reconciling may have had personal details restored by the upsert.
+    long cleaned = accountDetailsRepository.removeDeletedPersonalDetails();
+
     log.info(
         "Reconciliation of account details completed,"
-            + "total time taken: {}s, modified: {}, inserted: {}, soft deleted: {}",
-        Duration.between(startTime, Instant.now()).toSeconds(), modified, inserted, softDeleted);
+            + "total time taken: {}s, modified: {}, inserted: {}, soft deleted: {}, "
+            + "deleted accounts cleaned: {}",
+        Duration.between(startTime, Instant.now()).toSeconds(), modified, inserted, softDeleted,
+        cleaned);
 
     publishAccountRefresh(null);
 

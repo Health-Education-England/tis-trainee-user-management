@@ -222,6 +222,48 @@ class AccountDetailsResourceIntegrationTest {
   }
 
   @Test
+  void shouldRemovePersonalDetailsFromAccountDeletedDuringReconciliation() throws Exception {
+    final AccountDetails account = mongoTemplate.insert(AccountDetails.builder()
+        .sub(DELETED_SUB)
+        .email(EXISTING_EMAIL)
+        .traineeId(DELETED_TRAINEE_ID)
+        .forename("Deleted")
+        .surname("Trainee")
+        .build());
+
+    ListUsersResponse staleResponse = ListUsersResponse.builder()
+        .users(UserType.builder()
+            .attributes(
+                AttributeType.builder().name("sub").value(DELETED_SUB).build(),
+                AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
+                AttributeType.builder().name("custom:tisId").value(DELETED_TRAINEE_ID).build(),
+                AttributeType.builder().name("given_name").value("Deleted").build(),
+                AttributeType.builder().name("family_name").value("Trainee").build())
+            .build())
+        .build();
+
+    // Simulate the delete event being handled after Cognito was listed but before the upsert.
+    when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenAnswer(invocation -> {
+      accountDetailsRepository.softDeleteBySub(DELETED_SUB).orElseThrow();
+      return staleResponse;
+    });
+
+    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
+        .andExpect(status().isNoContent());
+
+    AccountDetails storedAccount = accountDetailsRepository.findBySub(DELETED_SUB).orElseThrow();
+    assertThat("Unexpected deleted flag.", storedAccount.deleted(), is(true));
+    assertThat("Unexpected trainee id.", storedAccount.traineeId(), is(DELETED_TRAINEE_ID));
+    assertThat("Unexpected email.", storedAccount.email(), nullValue());
+    assertThat("Unexpected forename.", storedAccount.forename(), nullValue());
+    assertThat("Unexpected surname.", storedAccount.surname(), nullValue());
+
+    verify(eventPublishService).publishAccountDeleteEvent(account.id());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
   void shouldPublishAllAccountsAfterReconcilingAccountDetails() throws Exception {
     ListUsersResponse cognitoResponse = ListUsersResponse.builder()
         .users(
