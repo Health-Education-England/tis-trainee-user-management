@@ -1447,6 +1447,28 @@ class UserAccountServiceTest {
         .publishAccountUpdateEvent(accountId, USER_ID_1, email, TRAINEE_ID_2, null, null);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
+      "UpdateUserAttributes"})
+  void shouldNotPublishAccountUpdateEventWhenAccountDeletedForCreateOrUpdateEvent(String apiName) {
+    AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
+    CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
+
+    UserAccountDetailsDto userDetails = UserAccountDetailsDto.builder()
+        .id(USER_ID_1)
+        .email("deleted@example.com")
+        .traineeId(TRAINEE_ID_2)
+        .build();
+    when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(userDetails);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(Optional.empty());
+
+    service.updateAccountDetails(event);
+
+    verify(accountDetailsRepository).upsertBySub(any());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), eq(USER_ID_1), any(), any(), any(), any());
+  }
+
   @Test
   void shouldIgnoreUnexpectedCognitoEventName() {
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);

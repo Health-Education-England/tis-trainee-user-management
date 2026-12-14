@@ -64,7 +64,7 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
   }
 
   @Override
-  public AccountDetails upsertBySub(AccountDetailsUpsertRequest upsertRequest) {
+  public Optional<AccountDetails> upsertBySub(AccountDetailsUpsertRequest upsertRequest) {
     String email = upsertRequest.email();
 
     if (email != null && !email.isEmpty()) {
@@ -76,9 +76,14 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
           AccountDetails.class);
     }
 
-    Query query = Query.query(Criteria.where(SUB_FIELD).is(upsertRequest.sub()));
-    return mongoOperations.findAndModify(query, buildUpsertUpdate(upsertRequest),
-        FindAndModifyOptions.options().upsert(true).returnNew(true), AccountDetails.class);
+    // Insert if absent, then update only if active, so soft deleted accounts are never modified.
+    Instant now = Instant.now();
+    mongoOperations.upsert(buildSubQuery(upsertRequest.sub()),
+        buildInsertUpdate(upsertRequest, now), AccountDetails.class);
+    AccountDetails account = mongoOperations.findAndModify(
+        buildActiveSubQuery(upsertRequest.sub()), buildActiveUpdate(upsertRequest, now),
+        FindAndModifyOptions.options().returnNew(true), AccountDetails.class);
+    return Optional.ofNullable(account);
   }
 
   @Override
@@ -101,24 +106,24 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
           new Update().unset(EMAIL_FIELD), AccountDetails.class);
     }
 
-    // Perform bulk upsert operations for each request.
+    // Perform bulk upsert operations for each request, the operations for a request are safe to
+    // execute in any order as the insert has no effect on existing (active or deleted) accounts.
     BulkOperations bulkOps = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
         AccountDetails.class);
 
+    Instant now = Instant.now();
     upsertRequests.forEach(request -> {
-      Query query = Query.query(Criteria.where(SUB_FIELD).is(request.sub()));
-      bulkOps.upsert(query, buildUpsertUpdate(request));
+      bulkOps.upsert(buildSubQuery(request.sub()), buildInsertUpdate(request, now));
+      bulkOps.updateOne(buildActiveSubQuery(request.sub()), buildActiveUpdate(request, now));
     });
     return bulkOps.execute();
   }
 
   @Override
   public Optional<AccountDetails> softDeleteBySub(String sub) {
-    Query query = Query.query(Criteria
-        .where(SUB_FIELD).is(sub)
-        .and(DELETED_FIELD).ne(true));
-    AccountDetails account = mongoOperations.findAndModify(query, buildSoftDeleteUpdate(),
-        FindAndModifyOptions.options().returnNew(true), AccountDetails.class);
+    AccountDetails account = mongoOperations.findAndModify(buildActiveSubQuery(sub),
+        buildSoftDeleteUpdate(), FindAndModifyOptions.options().returnNew(true),
+        AccountDetails.class);
     return Optional.ofNullable(account);
   }
 
@@ -132,15 +137,24 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
     return result.getModifiedCount();
   }
 
-  @Override
-  public long removeDeletedPersonalDetails() {
-    Query query = Query.query(Criteria.where(DELETED_FIELD).is(true).orOperator(
-        Criteria.where(EMAIL_FIELD).exists(true),
-        Criteria.where(FORENAME_FIELD).exists(true),
-        Criteria.where(SURNAME_FIELD).exists(true)));
-    UpdateResult result = mongoOperations.updateMulti(query,
-        unsetPersonalDetails(new Update()), AccountDetails.class);
-    return result.getModifiedCount();
+  /**
+   * Build a query matching the account with the given sub, whether active or soft deleted.
+   *
+   * @param sub The sub to match.
+   * @return The built {@link Query}.
+   */
+  private Query buildSubQuery(String sub) {
+    return Query.query(Criteria.where(SUB_FIELD).is(sub));
+  }
+
+  /**
+   * Build a query matching the account with the given sub, only if it is not soft deleted.
+   *
+   * @param sub The sub to match.
+   * @return The built {@link Query}.
+   */
+  private Query buildActiveSubQuery(String sub) {
+    return Query.query(Criteria.where(SUB_FIELD).is(sub).and(DELETED_FIELD).ne(true));
   }
 
   /**
@@ -150,42 +164,64 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @return The populated {@link Update}.
    */
   private Update buildSoftDeleteUpdate() {
-    return unsetPersonalDetails(new Update()
+    return new Update()
         .set(DELETED_FIELD, true)
-        .set(LAST_MODIFIED_FIELD, Instant.now()));
-  }
-
-  /**
-   * Add the removal of personal details (email and names) to the given update.
-   *
-   * @param update The update to modify.
-   * @return The modified {@link Update}.
-   */
-  private Update unsetPersonalDetails(Update update) {
-    return update
+        .set(LAST_MODIFIED_FIELD, Instant.now())
         .unset(EMAIL_FIELD)
         .unset(FORENAME_FIELD)
         .unset(SURNAME_FIELD);
   }
 
   /**
-   * Build the update document for an upsert, setting non-empty values and unsetting fields whose
-   * value is null or empty so stale data is not retained.
+   * Build the update document to insert a new account, only non-empty values are inserted. The
+   * update only uses $setOnInsert, so existing (active or soft deleted) accounts are not modified.
    *
    * @param request The account details to apply to the update.
+   * @param now     The timestamp to use as the last modified date.
    * @return The populated {@link Update}.
    */
-  private Update buildUpsertUpdate(AccountDetailsUpsertRequest request) {
+  private Update buildInsertUpdate(AccountDetailsUpsertRequest request, Instant now) {
     Update update = new Update()
         .setOnInsert(ID_FIELD, UUID.randomUUID())
-        .set(SUB_FIELD, request.sub())
-        .set(LAST_MODIFIED_FIELD, Instant.now())
+        .setOnInsert(LAST_MODIFIED_FIELD, now)
+        .setOnInsert(CLASS_FIELD, AccountDetails.class.getName());
+    setOnInsertIfPresent(update, EMAIL_FIELD, request.email());
+    setOnInsertIfPresent(update, TRAINEE_ID_FIELD, request.traineeId());
+    setOnInsertIfPresent(update, FORENAME_FIELD, request.forename());
+    setOnInsertIfPresent(update, SURNAME_FIELD, request.surname());
+    return update;
+  }
+
+  /**
+   * Build the update document for an active account, setting non-empty values and unsetting
+   * fields whose value is null or empty so stale data is not retained.
+   *
+   * @param request The account details to apply to the update.
+   * @param now     The timestamp to use as the last modified date.
+   * @return The populated {@link Update}.
+   */
+  private Update buildActiveUpdate(AccountDetailsUpsertRequest request, Instant now) {
+    Update update = new Update()
+        .set(LAST_MODIFIED_FIELD, now)
         .set(CLASS_FIELD, AccountDetails.class.getName());
     setOrUnset(update, EMAIL_FIELD, request.email());
     setOrUnset(update, TRAINEE_ID_FIELD, request.traineeId());
     setOrUnset(update, FORENAME_FIELD, request.forename());
     setOrUnset(update, SURNAME_FIELD, request.surname());
     return update;
+  }
+
+  /**
+   * Set the given field on insert if the value is not null/empty.
+   *
+   * @param update The update to modify.
+   * @param field  The field to set.
+   * @param value  The value to set, if present.
+   */
+  private void setOnInsertIfPresent(Update update, String field, String value) {
+    if (value != null && !value.isEmpty()) {
+      update.setOnInsert(field, value);
+    }
   }
 
   /**

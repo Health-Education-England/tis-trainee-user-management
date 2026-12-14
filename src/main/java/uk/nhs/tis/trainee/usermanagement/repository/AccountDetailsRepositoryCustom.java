@@ -36,19 +36,22 @@ public interface AccountDetailsRepositoryCustom {
 
   /**
    * Upsert (update or insert) account details based on the provided
-   * {@link AccountDetailsUpsertRequest} object. If an account with the same sub exists, it will be
-   * updated; otherwise, a new account will be created. Any existing accounts linked to one of the
-   * request email will have their email unset.
+   * {@link AccountDetailsUpsertRequest} object. If an active account with the same sub exists, it
+   * will be updated; if no account exists, a new account will be created. Soft deleted accounts are
+   * never modified. Any existing accounts linked to one of the request email will have their email
+   * unset.
    *
    * @param upsertRequest The account details to upsert.
+   * @return The upserted account details, empty if the account is soft deleted.
    */
-  AccountDetails upsertBySub(AccountDetailsUpsertRequest upsertRequest);
+  Optional<AccountDetails> upsertBySub(AccountDetailsUpsertRequest upsertRequest);
 
   /**
    * Bulk upsert (update or insert) account details based on the provided list of
-   * {@link AccountDetailsUpsertRequest} objects. If an account with the same sub exists, it will be
-   * updated; otherwise, a new account will be created. Any existing accounts linked to one of the
-   * request emails will have their email unset.
+   * {@link AccountDetailsUpsertRequest} objects. If an active account with the same sub exists, it
+   * will be updated; if no account exists, a new account will be created. Soft deleted accounts are
+   * never modified. Any existing accounts linked to one of the request emails will have their email
+   * unset.
    *
    * @param upsertRequests The list of account details to upsert.
    * @return The result of the bulk write operation.
@@ -75,14 +78,6 @@ public interface AccountDetailsRepositoryCustom {
    */
   long softDeleteByLastModifiedBefore(Instant timestamp);
 
-  /**
-   * Remove any personal details (email and names) from soft deleted account details, for example
-   * where an upsert re-populated an account that was deleted during reconciliation. The last
-   * modified date is not changed, so the retention period is unaffected.
-   *
-   * @return The number of soft deleted account details modified.
-   */
-  long removeDeletedPersonalDetails();
 
   /**
    * Record representing the request to upsert account details.

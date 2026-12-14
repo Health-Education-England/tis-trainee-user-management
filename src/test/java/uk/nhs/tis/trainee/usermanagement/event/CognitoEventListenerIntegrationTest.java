@@ -26,7 +26,10 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testcontainers.containers.localstack.LocalStackContainer.Service.SQS;
 
 import io.awspring.cloud.sqs.operations.SqsTemplate;
@@ -55,6 +58,10 @@ import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
+import uk.nhs.tis.trainee.usermanagement.dto.CognitoEventDto;
+import uk.nhs.tis.trainee.usermanagement.dto.CognitoEventDto.AdditionalEventData;
+import uk.nhs.tis.trainee.usermanagement.dto.EventBridgeEventDto;
+import uk.nhs.tis.trainee.usermanagement.dto.UserAccountDetailsDto;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 import uk.nhs.tis.trainee.usermanagement.service.CognitoService;
 import uk.nhs.tis.trainee.usermanagement.service.EventPublishService;
@@ -102,6 +109,9 @@ class CognitoEventListenerIntegrationTest {
 
   @Autowired
   private SqsTemplate sqsTemplate;
+
+  @Autowired
+  private CognitoEventListener cognitoEventListener;
 
   @MockitoBean
   private CognitoService cognitoService;
@@ -164,6 +174,56 @@ class CognitoEventListenerIntegrationTest {
 
           verify(eventPublishService).publishAccountDeleteEvent(account.id());
         });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminUpdateUserAttributes", "UpdateUserAttributes"})
+  void shouldNotRestoreOrPublishUpdateWhenAccountDeletedDuringUpdateEvent(String eventName) {
+    final AccountDetails account = mongoTemplate.insert(AccountDetails.builder()
+        .sub(SUB)
+        .email(EMAIL)
+        .traineeId(TRAINEE_ID)
+        .forename("Anthony")
+        .surname("Gilliam")
+        .build());
+
+    // Simulate the delete event being handled while the update event is getting the user details.
+    when(cognitoService.getUserDetails(SUB, false, false)).thenAnswer(invocation -> {
+      cognitoEventListener.handleCognitoEvent(buildEvent("AdminDeleteUser"));
+      return UserAccountDetailsDto.builder()
+          .id(SUB)
+          .email("updated@example.com")
+          .traineeId(TRAINEE_ID)
+          .forenames("Updated")
+          .surname("Name")
+          .build();
+    });
+
+    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
+
+    AccountDetails found = mongoTemplate.findOne(Query.query(Criteria.where("sub").is(SUB)),
+        AccountDetails.class);
+    assertThat("Expected account details to be retained.", found, notNullValue());
+    assertThat("Unexpected deleted flag.", found.deleted(), is(true));
+    assertThat("Unexpected trainee ID.", found.traineeId(), is(TRAINEE_ID));
+    assertThat("Unexpected email.", found.email(), nullValue());
+    assertThat("Unexpected forename.", found.forename(), nullValue());
+    assertThat("Unexpected surname.", found.surname(), nullValue());
+
+    verify(eventPublishService).publishAccountDeleteEvent(account.id());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  /**
+   * Build a Cognito event for the test sub with the given event name.
+   *
+   * @param eventName The name of the Cognito event.
+   * @return The built event.
+   */
+  private static EventBridgeEventDto<CognitoEventDto> buildEvent(String eventName) {
+    return new EventBridgeEventDto<>(UUID.randomUUID(),
+        new CognitoEventDto(eventName, Instant.now(), new AdditionalEventData(SUB)));
   }
 }
 

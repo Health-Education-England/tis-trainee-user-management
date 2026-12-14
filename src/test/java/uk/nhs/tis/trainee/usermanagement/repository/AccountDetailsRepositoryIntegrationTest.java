@@ -33,6 +33,7 @@ import static org.springframework.data.domain.Sort.Direction.ASC;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.FindIterable;
 import java.time.Duration;
 import java.time.Instant;
@@ -455,41 +456,68 @@ class AccountDetailsRepositoryIntegrationTest {
     }
 
     @Test
-    void shouldRemovePersonalDetailsOnlyFromDeletedAccounts() {
-      Instant past = Instant.now().minus(Duration.ofDays(1)).truncatedTo(ChronoUnit.MILLIS);
+    void shouldReturnInsertedAccountOnUpsertInsert() {
+      Optional<AccountDetails> result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder()
+              .sub(SUB).email(EMAIL).traineeId(TRAINEE_ID).forename("F").surname("S").build());
 
-      // Deleted account re-populated by an upsert that raced the deletion.
-      final AccountDetails restored = template.insert(AccountDetails.builder()
-          .sub("restored").email(EMAIL).traineeId(TRAINEE_ID).forename("F").surname("S")
-          .deleted(true).build());
-      final AccountDetails clean = template.insert(AccountDetails.builder()
-          .sub("clean").traineeId(TRAINEE_ID).deleted(true).build());
-      final AccountDetails active = template.insert(AccountDetails.builder()
-          .sub("active").email("active@example.com").forename("A").surname("B").build());
-      template.updateMulti(new Query(), Update.update("lastModified", past),
-          AccountDetails.class);
+      AccountDetails account = result.orElseThrow();
+      assertThat("Unexpected id.", account.id(), notNullValue());
+      assertThat("Unexpected sub.", account.sub(), is(SUB));
+      assertThat("Unexpected email.", account.email(), is(EMAIL));
+      assertThat("Unexpected trainee ID.", account.traineeId(), is(TRAINEE_ID));
+      assertThat("Unexpected forename.", account.forename(), is("F"));
+      assertThat("Unexpected surname.", account.surname(), is("S"));
+      assertThat("Unexpected deleted flag.", account.deleted(), is(false));
+      assertThat("Unexpected stored account.", repository.findBySub(SUB).orElseThrow(),
+          is(account));
+    }
 
-      long count = repository.removeDeletedPersonalDetails();
+    @Test
+    void shouldNotModifyDeletedAccountOnUpsert() {
+      AccountDetails deleted = insertDeletedAccount();
 
-      assertThat("Unexpected cleaned count.", count, is(1L));
+      Optional<AccountDetails> result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder()
+              .sub(SUB).email(EMAIL).traineeId("new-trainee").forename("F").surname("S").build());
 
-      AccountDetails storedRestored = repository.findById(restored.id()).orElseThrow();
-      assertThat("Unexpected deleted flag.", storedRestored.deleted(), is(true));
-      assertThat("Unexpected sub.", storedRestored.sub(), is("restored"));
-      assertThat("Unexpected trainee ID.", storedRestored.traineeId(), is(TRAINEE_ID));
-      assertThat("Unexpected email.", storedRestored.email(), nullValue());
-      assertThat("Unexpected forename.", storedRestored.forename(), nullValue());
-      assertThat("Unexpected surname.", storedRestored.surname(), nullValue());
-      assertThat("lastModified should not be updated.", storedRestored.lastModified(),
-          is(past));
+      assertThat("Unexpected upsert result.", result.isPresent(), is(false));
+      assertThat("Unexpected account count.", repository.count(), is(1L));
+      assertThat("Expected deleted account to be unchanged.",
+          repository.findById(deleted.id()).orElseThrow(), is(deleted));
+    }
 
-      assertThat("Expected clean deleted account to be unchanged.",
-          repository.findById(clean.id()).orElseThrow().lastModified(), is(past));
+    @Test
+    void shouldCountInsertsAndModificationsOnBulkUpsert() {
+      template.insert(AccountDetails.builder().sub(SUB).traineeId("stale-trainee").build());
 
-      AccountDetails storedActive = repository.findById(active.id()).orElseThrow();
-      assertThat("Unexpected active email.", storedActive.email(), is("active@example.com"));
-      assertThat("Unexpected active forename.", storedActive.forename(), is("A"));
-      assertThat("Unexpected active surname.", storedActive.surname(), is("B"));
+      BulkWriteResult result = repository.bulkUpsertBySub(List.of(
+          AccountDetailsUpsertRequest.builder().sub(SUB).traineeId(TRAINEE_ID).build(),
+          AccountDetailsUpsertRequest.builder().sub("new-sub").traineeId(TRAINEE_ID).build()));
+
+      assertThat("Unexpected inserted count.", result.getUpserts().size(), is(1));
+      assertThat("Unexpected modified count.", result.getModifiedCount(), is(1));
+      assertThat("Unexpected inserted trainee ID.",
+          repository.findBySub("new-sub").orElseThrow().traineeId(), is(TRAINEE_ID));
+      assertThat("Unexpected updated trainee ID.",
+          repository.findBySub(SUB).orElseThrow().traineeId(), is(TRAINEE_ID));
+    }
+
+    @Test
+    void shouldNotModifyDeletedAccountOnBulkUpsert() {
+      final AccountDetails deleted = insertDeletedAccount();
+
+      BulkWriteResult result = repository.bulkUpsertBySub(List.of(
+          AccountDetailsUpsertRequest.builder()
+              .sub(SUB).email(EMAIL).traineeId("new-trainee").forename("F").surname("S").build(),
+          AccountDetailsUpsertRequest.builder()
+              .sub("new-sub").email("new@example.com").traineeId(TRAINEE_ID).build()));
+
+      assertThat("Unexpected inserted count.", result.getUpserts().size(), is(1));
+      assertThat("Unexpected modified count.", result.getModifiedCount(), is(0));
+      assertThat("Unexpected account count.", repository.count(), is(2L));
+      assertThat("Expected deleted account to be unchanged.",
+          repository.findById(deleted.id()).orElseThrow(), is(deleted));
     }
 
     @Test
@@ -537,6 +565,20 @@ class AccountDetailsRepositoryIntegrationTest {
       assertThat("Unexpected active account deleted flag.",
           found.stream().filter(a -> a.id().equals(active.id())).findFirst().orElseThrow()
               .deleted(), is(false));
+    }
+
+    /**
+     * Insert a soft deleted account for the test sub, last modified in the past.
+     *
+     * @return The stored deleted account.
+     */
+    private AccountDetails insertDeletedAccount() {
+      template.insert(AccountDetails.builder()
+          .sub(SUB).traineeId(TRAINEE_ID).deleted(true).build());
+      Instant past = Instant.now().minus(Duration.ofDays(1)).truncatedTo(ChronoUnit.MILLIS);
+      template.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
+          Update.update("lastModified", past), AccountDetails.class);
+      return repository.findBySub(SUB).orElseThrow();
     }
   }
 }
