@@ -966,7 +966,6 @@ class UserAccountServiceTest {
 
     InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
     inOrder.verify(accountDetailsRepository).softDeleteByLastModifiedBefore(any());
-    inOrder.verify(accountDetailsRepository).removeDeletedPersonalDetails();
     inOrder.verify(accountDetailsRepository).findAllBy();
     inOrder.verify(eventPublishService).publishAccountDeleteEvent(deletedAccount.id());
     inOrder.verify(accountDetailsRepository).deleteByDeletedIsTrueAndLastModifiedBefore(any());
@@ -1134,7 +1133,6 @@ class UserAccountServiceTest {
     InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
     inOrder.verify(accountDetailsRepository).bulkUpsertBySub(any());
     inOrder.verify(accountDetailsRepository).softDeleteByLastModifiedBefore(any());
-    inOrder.verify(accountDetailsRepository).removeDeletedPersonalDetails();
     inOrder.verify(accountDetailsRepository).findAllBy();
     inOrder.verify(eventPublishService).publishAccountUpdateEvent(account1.id(), account1.sub(),
         account1.email(), account1.traineeId(), FORENAMES_1, SURNAME_1);
@@ -1315,7 +1313,7 @@ class UserAccountServiceTest {
         .email(newEmail)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(Optional.of(upsertedAccount));
 
     service.updateAccountDetails(event);
 
@@ -1358,7 +1356,7 @@ class UserAccountServiceTest {
         .forename(FORENAMES_2)
         .surname(SURNAME_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(Optional.of(upsertedAccount));
 
     service.updateAccountDetails(event);
 
@@ -1401,7 +1399,7 @@ class UserAccountServiceTest {
         .email(newEmail)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(Optional.of(upsertedAccount));
 
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
     service.updateAccountDetails(event);
@@ -1434,7 +1432,7 @@ class UserAccountServiceTest {
         .email(email)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(Optional.of(upsertedAccount));
 
     CognitoEventDto event = new CognitoEventDto("SignUp", Instant.now(), additionalEventData);
     service.updateAccountDetails(event);
