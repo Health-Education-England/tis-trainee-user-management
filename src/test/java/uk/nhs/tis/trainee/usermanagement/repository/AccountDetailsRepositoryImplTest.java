@@ -27,6 +27,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -44,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoOperations;
@@ -51,6 +53,7 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertRequest;
+import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertResult;
 
 class AccountDetailsRepositoryImplTest {
 
@@ -183,6 +186,47 @@ class AccountDetailsRepositoryImplTest {
           is(notNullValue()));
     }
 
+    @Test
+    void shouldFindDisplacedAccountsBeforeUnsettingStaleEmail() {
+      repository.upsertBySub(AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
+
+      ArgumentCaptor<Query> findQueryCaptor = ArgumentCaptor.captor();
+      ArgumentCaptor<Query> unsetQueryCaptor = ArgumentCaptor.captor();
+
+      InOrder inOrder = inOrder(mongoOperations);
+      inOrder.verify(mongoOperations).find(findQueryCaptor.capture(), eq(AccountDetails.class));
+      inOrder.verify(mongoOperations).updateMulti(unsetQueryCaptor.capture(), any(Update.class),
+          eq(AccountDetails.class));
+      inOrder.verify(mongoOperations).findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class));
+
+      assertThat("Unexpected displaced accounts query.",
+          findQueryCaptor.getValue().getQueryObject(),
+          is(unsetQueryCaptor.getValue().getQueryObject()));
+    }
+
+    @Test
+    void shouldReturnUpsertedAccountAndDisplacedAccountsWithoutEmail() {
+      AccountDetails displaced = AccountDetails.builder()
+          .id(UUID.randomUUID())
+          .sub("displaced-sub")
+          .email(EMAIL)
+          .traineeId("displaced-trainee")
+          .build();
+      when(mongoOperations.find(any(Query.class), eq(AccountDetails.class)))
+          .thenReturn(List.of(displaced));
+
+      AccountDetails account = AccountDetails.builder().sub(SUB).email(EMAIL).build();
+      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(account);
+
+      AccountDetailsUpsertResult result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
+
+      assertThat("Unexpected upsert result.", result,
+          is(new AccountDetailsUpsertResult(account, List.of(displaced.withEmail(null)))));
+    }
+
     @ParameterizedTest
     @NullAndEmptySource
     void shouldNotUnsetStaleEmailWhenNullOrEmpty(String value) {
@@ -192,10 +236,17 @@ class AccountDetailsRepositoryImplTest {
           .traineeId(TRAINEE_ID)
           .build();
 
-      repository.upsertBySub(request);
+      AccountDetails account = AccountDetails.builder().sub(SUB).build();
+      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(account);
 
+      AccountDetailsUpsertResult result = repository.upsertBySub(request);
+
+      verify(mongoOperations, never()).find(any(Query.class), eq(AccountDetails.class));
       verify(mongoOperations, never()).updateMulti(any(Query.class), any(Update.class),
           eq(AccountDetails.class));
+      assertThat("Unexpected upsert result.", result,
+          is(new AccountDetailsUpsertResult(account, List.of())));
     }
   }
 
@@ -371,20 +422,15 @@ class AccountDetailsRepositoryImplTest {
       verify(mongoOperations).updateMulti(queryCaptor.capture(), updateCaptor.capture(),
           eq(AccountDetails.class));
 
+      // Each email is only unset from accounts other than its requested owner, so requested
+      // accounts also release an email being reassigned within the batch (e.g. a swap).
       Document query = queryCaptor.getValue().getQueryObject();
-      assertThat("Unexpected query keys.", query.keySet(), containsInAnyOrder("sub", "email"));
-
-      Document emailCondition = query.get("email", Document.class);
-      assertThat("Unexpected email condition keys.", emailCondition.keySet(),
-          containsInAnyOrder("$in"));
-      assertThat("Unexpected email condition.", (Collection<?>) emailCondition.get("$in"),
-          containsInAnyOrder(EMAIL, "test2@example.com"));
-
-      Document subCondition = query.get("sub", Document.class);
-      assertThat("Unexpected sub condition keys.", subCondition.keySet(),
-          containsInAnyOrder("$nin"));
-      assertThat("Unexpected sub condition.", (Collection<?>) subCondition.get("$nin"),
-          containsInAnyOrder(SUB, "sub-2"));
+      assertThat("Unexpected query keys.", query.keySet(), containsInAnyOrder("$or"));
+      assertThat("Unexpected stale email clauses.", (Collection<?>) query.get("$or"),
+          containsInAnyOrder(
+              new Document("email", EMAIL).append("sub", new Document("$ne", SUB)),
+              new Document("email", "test2@example.com")
+                  .append("sub", new Document("$ne", "sub-2"))));
 
       Document update = updateCaptor.getValue().getUpdateObject();
       assertThat("Unexpected update keys.", update.keySet(), containsInAnyOrder("$unset"));

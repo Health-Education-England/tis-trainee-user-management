@@ -63,6 +63,7 @@ import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEventType;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepository;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertRequest;
+import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertResult;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountEventRepository;
 
 /**
@@ -564,34 +565,33 @@ public class UserAccountService {
       }
       case "AdminCreateUser", "SignUp", "AdminUpdateUserAttributes", "UpdateUserAttributes" -> {
         UserAccountDetailsDto userDetails = cognitoService.getUserDetails(sub, false, false);
-        String email = userDetails.getEmail();
-        String traineeId = userDetails.getTraineeId();
 
-        // handle affected account from email update
-        // unset email of stale account if email is the same (email should be unique)
-        if (email != null && !email.isEmpty()) {
-          for (AccountDetails staledAccount : accountDetailsRepository.findByEmailAndSubNot(
-              email, sub)) {
-            eventPublishService.publishAccountUpdateEvent(staledAccount.id(), staledAccount.sub(),
-                null, staledAccount.traineeId(), staledAccount.forename(),
-                staledAccount.surname());
-          }
-        }
-
-        AccountDetails account = accountDetailsRepository.upsertBySub(
+        // Accounts which had their email reassigned are only published once the upsert has been
+        // applied, so the published state matches the stored state.
+        AccountDetailsUpsertResult result = accountDetailsRepository.upsertBySub(
             AccountDetailsUpsertRequest.builder()
                 .sub(sub)
-                .email(email)
-                .traineeId(traineeId)
+                .email(userDetails.getEmail())
+                .traineeId(userDetails.getTraineeId())
                 .forename(userDetails.getForenames())
                 .surname(userDetails.getSurname())
                 .build());
 
-        eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
-            account.email(), account.traineeId(), account.forename(), account.surname());
+        result.displacedAccounts().forEach(this::publishAccountUpdateEvent);
+        publishAccountUpdateEvent(result.account());
       }
       default -> log.warn("Received unexpected Cognito event '{}', ignoring.", eventName);
     }
+  }
+
+  /**
+   * Publish an account update event for the given account details.
+   *
+   * @param account The account details to publish.
+   */
+  private void publishAccountUpdateEvent(AccountDetails account) {
+    eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(), account.email(),
+        account.traineeId(), account.forename(), account.surname());
   }
 
   /**

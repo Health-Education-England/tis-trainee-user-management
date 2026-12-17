@@ -35,18 +35,20 @@ public interface AccountDetailsRepositoryCustom {
   /**
    * Upsert (update or insert) account details based on the provided
    * {@link AccountDetailsUpsertRequest} object. If an account with the same sub exists, it will be
-   * updated; otherwise, a new account will be created. Any existing accounts linked to one of the
-   * request email will have their email unset.
+   * updated; otherwise, a new account will be created. Any other accounts linked to the request
+   * email will have their email unset.
    *
    * @param upsertRequest The account details to upsert.
+   * @return The upsert result, including any other accounts which had their email unset.
    */
-  AccountDetails upsertBySub(AccountDetailsUpsertRequest upsertRequest);
+  AccountDetailsUpsertResult upsertBySub(AccountDetailsUpsertRequest upsertRequest);
 
   /**
    * Bulk upsert (update or insert) account details based on the provided list of
    * {@link AccountDetailsUpsertRequest} objects. If an account with the same sub exists, it will be
-   * updated; otherwise, a new account will be created. Any existing accounts linked to one of the
-   * request emails will have their email unset.
+   * updated; otherwise, a new account will be created. Any other accounts linked to one of the
+   * request emails will have their email unset, including requested accounts whose email is
+   * reassigned within the batch.
    *
    * @param upsertRequests The list of account details to upsert.
    * @return The result of the bulk write operation.
@@ -65,6 +67,18 @@ public interface AccountDetailsRepositoryCustom {
   @Builder
   record AccountDetailsUpsertRequest(String sub, String email, String traineeId, String forename,
                                      String surname) {
+
+  }
+
+  /**
+   * Record representing the result of an upsert.
+   *
+   * @param account           The upserted account details.
+   * @param displacedAccounts Other accounts which had their email unset, as it was reassigned to
+   *                          the upserted account.
+   */
+  record AccountDetailsUpsertResult(AccountDetails account,
+                                    List<AccountDetails> displacedAccounts) {
 
   }
 }

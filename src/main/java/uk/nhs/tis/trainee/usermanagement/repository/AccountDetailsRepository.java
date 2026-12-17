@@ -22,7 +22,6 @@
 package uk.nhs.tis.trainee.usermanagement.repository;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -50,15 +49,6 @@ public interface AccountDetailsRepository extends MongoRepository<AccountDetails
    * @return A set of account details for the given trainee ID.
    */
   Set<AccountDetails> findAllByTraineeId(String traineeId);
-
-  /**
-   * Find account details for a given email but not the same sub.
-   *
-   * @param email The email of the account to find.
-   * @param sub The sub of the account to filter out.
-   * @return The account details, if found.
-   */
-  List<AccountDetails> findByEmailAndSubNot(String email, String sub);
 
   /**
    * Find account details for a given sub.

@@ -94,6 +94,7 @@ import uk.nhs.tis.trainee.usermanagement.model.AccountEvent;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEventType;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepository;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertRequest;
+import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertResult;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountEventRepository;
 
 class UserAccountServiceTest {
@@ -1194,7 +1195,6 @@ class UserAccountServiceTest {
     assertThrows(UserNotFoundException.class, () -> service.updateAccountDetails(event));
 
     verify(accountDetailsRepository, never()).deleteBySub(any());
-    verify(accountDetailsRepository, never()).findByEmailAndSubNot(any(), any());
     verify(accountDetailsRepository, never()).upsertBySub(any());
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
@@ -1223,11 +1223,10 @@ class UserAccountServiceTest {
         .email(newEmail)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        new AccountDetailsUpsertResult(upsertedAccount, List.of()));
 
     service.updateAccountDetails(event);
-
-    verify(accountDetailsRepository).findByEmailAndSubNot(newEmail, USER_ID_1);
 
     ArgumentCaptor<AccountDetailsUpsertRequest> upsertCaptor = ArgumentCaptor.captor();
     verify(accountDetailsRepository).upsertBySub(upsertCaptor.capture());
@@ -1266,7 +1265,8 @@ class UserAccountServiceTest {
         .forename(FORENAMES_2)
         .surname(SURNAME_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        new AccountDetailsUpsertResult(upsertedAccount, List.of()));
 
     service.updateAccountDetails(event);
 
@@ -1280,7 +1280,7 @@ class UserAccountServiceTest {
   @ParameterizedTest
   @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
       "UpdateUserAttributes"})
-  void shouldPublishAndUpsertWhenCreateOrUpdateEvent(String apiName) {
+  void shouldPublishDisplacedAccountsAfterUpsertWhenCreateOrUpdateEvent(String apiName) {
     String newEmail = "email@email.com";
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
 
@@ -1291,16 +1291,13 @@ class UserAccountServiceTest {
         .build();
     when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(userDetails);
 
-    AccountDetails staledAccount = AccountDetails.builder()
+    AccountDetails displacedAccount = AccountDetails.builder()
         .id(UUID.randomUUID())
         .sub("old-sub")
-        .email(newEmail)
         .traineeId(TRAINEE_ID_1)
         .forename(FORENAMES_1)
         .surname(SURNAME_1)
         .build();
-    when(accountDetailsRepository.findByEmailAndSubNot(newEmail, USER_ID_1))
-        .thenReturn(List.of(staledAccount));
 
     UUID accountId = UUID.randomUUID();
     AccountDetails upsertedAccount = AccountDetails.builder()
@@ -1309,16 +1306,17 @@ class UserAccountServiceTest {
         .email(newEmail)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        new AccountDetailsUpsertResult(upsertedAccount, List.of(displacedAccount)));
 
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
     service.updateAccountDetails(event);
 
     InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
-    inOrder.verify(eventPublishService)
-        .publishAccountUpdateEvent(staledAccount.id(), staledAccount.sub(), null,
-            staledAccount.traineeId(), FORENAMES_1, SURNAME_1);
     inOrder.verify(accountDetailsRepository).upsertBySub(any());
+    inOrder.verify(eventPublishService)
+        .publishAccountUpdateEvent(displacedAccount.id(), displacedAccount.sub(), null,
+            displacedAccount.traineeId(), FORENAMES_1, SURNAME_1);
     inOrder.verify(eventPublishService)
         .publishAccountUpdateEvent(accountId, USER_ID_1, newEmail, TRAINEE_ID_2, null, null);
   }
@@ -1342,12 +1340,12 @@ class UserAccountServiceTest {
         .email(email)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        new AccountDetailsUpsertResult(upsertedAccount, List.of()));
 
     CognitoEventDto event = new CognitoEventDto("SignUp", Instant.now(), additionalEventData);
     service.updateAccountDetails(event);
 
-    verify(accountDetailsRepository, never()).findByEmailAndSubNot(any(), any());
     verify(accountDetailsRepository).upsertBySub(any(AccountDetailsUpsertRequest.class));
     verify(eventPublishService, times(1))
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
