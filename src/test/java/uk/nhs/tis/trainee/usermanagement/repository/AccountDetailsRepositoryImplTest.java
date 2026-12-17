@@ -103,10 +103,10 @@ class AccountDetailsRepositoryImplTest {
       inOrder.verify(mongoOperations).findAndModify(updateQueryCaptor.capture(),
           updateCaptor.capture(), optionsCaptor.capture(), eq(AccountDetails.class));
 
-      assertSubQuery(insertQueryCaptor.getValue(), SUB);
+      assertQueryBySub(insertQueryCaptor.getValue(), SUB);
       assertInsertUpdate(insertUpdateCaptor.getValue(), request);
 
-      assertActiveSubQuery(updateQueryCaptor.getValue(), SUB);
+      assertActiveQueryBySub(updateQueryCaptor.getValue(), SUB);
       assertActiveUpdate(updateCaptor.getValue(), request);
 
       FindAndModifyOptions options = optionsCaptor.getValue();
@@ -259,9 +259,9 @@ class AccountDetailsRepositoryImplTest {
       List<AccountDetailsUpsertRequest> requests = List.of(request1, request2);
       for (int i = 0; i < requests.size(); i++) {
         AccountDetailsUpsertRequest request = requests.get(i);
-        assertSubQuery(insertQueryCaptor.getAllValues().get(i), request.sub());
+        assertQueryBySub(insertQueryCaptor.getAllValues().get(i), request.sub());
         assertInsertUpdate(insertUpdateCaptor.getAllValues().get(i), request);
-        assertActiveSubQuery(updateQueryCaptor.getAllValues().get(i), request.sub());
+        assertActiveQueryBySub(updateQueryCaptor.getAllValues().get(i), request.sub());
         assertActiveUpdate(updateCaptor.getAllValues().get(i), request);
       }
 
@@ -480,7 +480,7 @@ class AccountDetailsRepositoryImplTest {
    * @param query The query to verify.
    * @param sub   The expected sub.
    */
-  private static void assertSubQuery(Query query, String sub) {
+  private static void assertQueryBySub(Query query, String sub) {
     Document queryObject = query.getQueryObject();
     assertThat("Unexpected query keys.", queryObject.keySet(), containsInAnyOrder("sub"));
     assertThat("Unexpected query sub.", queryObject.get("sub"), is(sub));
@@ -492,7 +492,7 @@ class AccountDetailsRepositoryImplTest {
    * @param query The query to verify.
    * @param sub   The expected sub.
    */
-  private static void assertActiveSubQuery(Query query, String sub) {
+  private static void assertActiveQueryBySub(Query query, String sub) {
     Document queryObject = query.getQueryObject();
     assertThat("Unexpected query keys.", queryObject.keySet(),
         containsInAnyOrder("sub", "deleted"));

@@ -78,10 +78,10 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
 
     // Insert if absent, then update only if active, so soft deleted accounts are never modified.
     Instant now = Instant.now();
-    mongoOperations.upsert(buildSubQuery(upsertRequest.sub()),
+    mongoOperations.upsert(buildQueryBySub(upsertRequest.sub()),
         buildInsertUpdate(upsertRequest, now), AccountDetails.class);
     AccountDetails account = mongoOperations.findAndModify(
-        buildActiveSubQuery(upsertRequest.sub()), buildActiveUpdate(upsertRequest, now),
+        buildActiveQueryBySub(upsertRequest.sub()), buildActiveUpdate(upsertRequest, now),
         FindAndModifyOptions.options().returnNew(true), AccountDetails.class);
     return Optional.ofNullable(account);
   }
@@ -113,15 +113,15 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
 
     Instant now = Instant.now();
     upsertRequests.forEach(request -> {
-      bulkOps.upsert(buildSubQuery(request.sub()), buildInsertUpdate(request, now));
-      bulkOps.updateOne(buildActiveSubQuery(request.sub()), buildActiveUpdate(request, now));
+      bulkOps.upsert(buildQueryBySub(request.sub()), buildInsertUpdate(request, now));
+      bulkOps.updateOne(buildActiveQueryBySub(request.sub()), buildActiveUpdate(request, now));
     });
     return bulkOps.execute();
   }
 
   @Override
   public Optional<AccountDetails> softDeleteBySub(String sub) {
-    AccountDetails account = mongoOperations.findAndModify(buildActiveSubQuery(sub),
+    AccountDetails account = mongoOperations.findAndModify(buildActiveQueryBySub(sub),
         buildSoftDeleteUpdate(), FindAndModifyOptions.options().returnNew(true),
         AccountDetails.class);
     return Optional.ofNullable(account);
@@ -143,7 +143,7 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @param sub The sub to match.
    * @return The built {@link Query}.
    */
-  private Query buildSubQuery(String sub) {
+  private Query buildQueryBySub(String sub) {
     return Query.query(Criteria.where(SUB_FIELD).is(sub));
   }
 
@@ -153,7 +153,7 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @param sub The sub to match.
    * @return The built {@link Query}.
    */
-  private Query buildActiveSubQuery(String sub) {
+  private Query buildActiveQueryBySub(String sub) {
     return Query.query(Criteria.where(SUB_FIELD).is(sub).and(DELETED_FIELD).ne(true));
   }
 

@@ -58,10 +58,6 @@ dependencies {
   implementation("io.micrometer:micrometer-core")
   implementation("io.micrometer:micrometer-registry-cloudwatch2")
 
-  //Amazon Cloudwatch
-  implementation("io.micrometer:micrometer-core")
-  implementation("io.micrometer:micrometer-registry-cloudwatch2")
-
   testImplementation("org.springframework.boot:spring-boot-starter-test")
   testImplementation("org.springframework.boot:spring-boot-testcontainers")
   testImplementation("org.testcontainers:junit-jupiter")
