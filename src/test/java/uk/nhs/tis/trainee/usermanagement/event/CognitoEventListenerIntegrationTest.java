@@ -27,8 +27,12 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testcontainers.containers.localstack.LocalStackContainer.Service.SQS;
 
@@ -42,6 +46,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
@@ -53,6 +58,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -76,6 +82,8 @@ class CognitoEventListenerIntegrationTest {
   private static final String SUB = UUID.randomUUID().toString();
   private static final String TRAINEE_ID = UUID.randomUUID().toString();
   private static final String EMAIL = "deleted@example.com";
+  private static final String OTHER_SUB = UUID.randomUUID().toString();
+  private static final String OTHER_TRAINEE_ID = UUID.randomUUID().toString();
 
   @Container
   @ServiceConnection
@@ -101,7 +109,9 @@ class CognitoEventListenerIntegrationTest {
 
   @BeforeAll
   static void setUpBeforeAll() throws IOException, InterruptedException {
-    localstack.execInContainer("awslocal sqs create-queue --queue-name", COGNITO_EVENTS_QUEUE);
+    ExecResult result = localstack.execInContainer("awslocal", "sqs", "create-queue",
+        "--queue-name", COGNITO_EVENTS_QUEUE);
+    assertThat("Failed to create queue: " + result.getStderr(), result.getExitCode(), is(0));
   }
 
   @Autowired
@@ -213,6 +223,135 @@ class CognitoEventListenerIntegrationTest {
     verify(eventPublishService).publishAccountDeleteEvent(account.id());
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminUpdateUserAttributes", "UpdateUserAttributes"})
+  void shouldNotClearOrPublishReusedEmailWhenStaleUpdateEventForDeletedAccount(String eventName) {
+    final AccountDetails deleted = mongoTemplate.insert(AccountDetails.builder()
+        .sub(SUB)
+        .traineeId(TRAINEE_ID)
+        .deleted(true)
+        .build());
+    mongoTemplate.insert(AccountDetails.builder()
+        .sub(OTHER_SUB)
+        .email(EMAIL)
+        .traineeId(OTHER_TRAINEE_ID)
+        .build());
+    final AccountDetails active = mongoTemplate.findOne(
+        Query.query(Criteria.where("sub").is(OTHER_SUB)), AccountDetails.class);
+
+    // The stale user details still contain the email which has since been reused.
+    when(cognitoService.getUserDetails(SUB, false, false)).thenReturn(
+        UserAccountDetailsDto.builder()
+            .id(SUB)
+            .email(EMAIL)
+            .traineeId(TRAINEE_ID)
+            .build());
+
+    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
+
+    AccountDetails foundActive = mongoTemplate.findOne(
+        Query.query(Criteria.where("sub").is(OTHER_SUB)), AccountDetails.class);
+    assertThat("Expected active account to be unchanged.", foundActive, is(active));
+    AccountDetails foundDeleted = mongoTemplate.findOne(
+        Query.query(Criteria.where("sub").is(SUB)), AccountDetails.class);
+    assertThat("Expected deleted account to be unchanged.", foundDeleted.deleted(), is(true));
+    assertThat("Unexpected deleted account email.", foundDeleted.email(), nullValue());
+    assertThat("Unexpected deleted account id.", foundDeleted.id(), is(deleted.id()));
+
+    verifyNoInteractions(eventPublishService);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminUpdateUserAttributes", "UpdateUserAttributes"})
+  void shouldClearAndPublishDisplacedAccountWhenUpdateEventForActiveAccount(String eventName) {
+    final AccountDetails account = mongoTemplate.insert(AccountDetails.builder()
+        .sub(SUB)
+        .traineeId(TRAINEE_ID)
+        .build());
+    final AccountDetails displaced = mongoTemplate.insert(AccountDetails.builder()
+        .sub(OTHER_SUB)
+        .email(EMAIL)
+        .traineeId(OTHER_TRAINEE_ID)
+        .forename("Other")
+        .surname("Trainee")
+        .build());
+
+    when(cognitoService.getUserDetails(SUB, false, false)).thenReturn(
+        UserAccountDetailsDto.builder()
+            .id(SUB)
+            .email(EMAIL)
+            .traineeId(TRAINEE_ID)
+            .build());
+
+    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
+
+    AccountDetails foundDisplaced = mongoTemplate.findOne(
+        Query.query(Criteria.where("sub").is(OTHER_SUB)), AccountDetails.class);
+    assertThat("Unexpected displaced account email.", foundDisplaced.email(), nullValue());
+    AccountDetails foundAccount = mongoTemplate.findOne(
+        Query.query(Criteria.where("sub").is(SUB)), AccountDetails.class);
+    assertThat("Unexpected account email.", foundAccount.email(), is(EMAIL));
+
+    InOrder inOrder = inOrder(eventPublishService);
+    inOrder.verify(eventPublishService).publishAccountUpdateEvent(displaced.id(), OTHER_SUB, null,
+        OTHER_TRAINEE_ID, "Other", "Trainee");
+    inOrder.verify(eventPublishService).publishAccountUpdateEvent(account.id(), SUB, EMAIL,
+        TRAINEE_ID, null, null);
+    verifyNoMoreInteractions(eventPublishService);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
+      "UpdateUserAttributes"})
+  void shouldNotInsertOrPublishUpdateWhenDeletedBeforeFirstUpsert(String eventName) {
+    // Simulate the delete event being handled, before the account details were ever stored, while
+    // the create/update event is getting the user details.
+    when(cognitoService.getUserDetails(SUB, false, false)).thenAnswer(invocation -> {
+      cognitoEventListener.handleCognitoEvent(buildEvent("AdminDeleteUser"));
+      return UserAccountDetailsDto.builder()
+          .id(SUB)
+          .email(EMAIL)
+          .traineeId(TRAINEE_ID)
+          .forenames("Stale")
+          .surname("Name")
+          .build();
+    });
+
+    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
+
+    assertThat("Unexpected account count.", mongoTemplate.count(new Query(), AccountDetails.class),
+        is(1L));
+    AccountDetails found = mongoTemplate.findOne(Query.query(Criteria.where("sub").is(SUB)),
+        AccountDetails.class);
+    assertThat("Expected deleted tombstone to be retained.", found, notNullValue());
+    assertThat("Unexpected deleted flag.", found.deleted(), is(true));
+    assertThat("Unexpected trainee ID.", found.traineeId(), nullValue());
+    assertThat("Unexpected email.", found.email(), nullValue());
+    assertThat("Unexpected forename.", found.forename(), nullValue());
+    assertThat("Unexpected surname.", found.surname(), nullValue());
+
+    verify(eventPublishService).publishAccountDeleteEvent(found.id());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
+  void shouldNotResetTombstoneWhenDeleteEventRedelivered(String eventName) {
+    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
+    Instant past = Instant.now().minus(Duration.ofDays(30)).truncatedTo(ChronoUnit.MILLIS);
+    mongoTemplate.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
+        Update.update("lastModified", past), AccountDetails.class);
+
+    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
+
+    AccountDetails found = mongoTemplate.findOne(Query.query(Criteria.where("sub").is(SUB)),
+        AccountDetails.class);
+    assertThat("Unexpected deleted flag.", found.deleted(), is(true));
+    assertThat("lastModified should not be updated.", found.lastModified(), is(past));
+    verify(eventPublishService, times(2)).publishAccountDeleteEvent(found.id());
   }
 
   /**

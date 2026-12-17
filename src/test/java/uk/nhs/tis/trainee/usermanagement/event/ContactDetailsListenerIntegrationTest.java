@@ -50,6 +50,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -99,7 +100,9 @@ class ContactDetailsListenerIntegrationTest {
 
   @BeforeAll
   static void setUpBeforeAll() throws IOException, InterruptedException {
-    localstack.execInContainer("awslocal sqs create-queue --queue-name", CONTACT_DETAILS_QUEUE);
+    ExecResult result = localstack.execInContainer("awslocal", "sqs", "create-queue",
+        "--queue-name", CONTACT_DETAILS_QUEUE);
+    assertThat("Failed to create queue: " + result.getStderr(), result.getExitCode(), is(0));
   }
 
   @Autowired

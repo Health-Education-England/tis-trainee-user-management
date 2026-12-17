@@ -571,47 +571,44 @@ public class UserAccountService {
     switch (eventName) {
       case "AdminDeleteUser", "DeleteUser" -> {
         log.info("Soft deleting account details for user '{}'.", sub);
-        // Fall back to an existing soft deleted account so redelivered events are re-published.
-        accountDetailsRepository.softDeleteBySub(sub)
-            .or(() -> accountDetailsRepository.findBySub(sub))
-            .ifPresentOrElse(
-                account -> eventPublishService.publishAccountDeleteEvent(account.id()),
-                () -> log.info("No account details found for user '{}', skipping delete.", sub));
+        // A deleted tombstone is always retained, even if the account details were never stored,
+        // so stale creates are rejected. Previously deleted accounts are re-published unchanged.
+        AccountDetails account = accountDetailsRepository.softDeleteBySub(sub);
+        eventPublishService.publishAccountDeleteEvent(account.id());
       }
       case "AdminCreateUser", "SignUp", "AdminUpdateUserAttributes", "UpdateUserAttributes" -> {
         UserAccountDetailsDto userDetails = cognitoService.getUserDetails(sub, false, false);
-        String email = userDetails.getEmail();
-        String traineeId = userDetails.getTraineeId();
 
-        // handle affected account from email update
-        // unset email of stale account if email is the same (email should be unique)
-        if (email != null && !email.isEmpty()) {
-          for (AccountDetails staledAccount : accountDetailsRepository.findByEmailAndSubNot(
-              email, sub)) {
-            eventPublishService.publishAccountUpdateEvent(staledAccount.id(), staledAccount.sub(),
-                null, staledAccount.traineeId(), staledAccount.forename(),
-                staledAccount.surname());
-          }
-        }
-
-        // Soft deleted accounts are not modified, so must not be published as updates.
+        // Accounts displaced by an email reassignment are only returned once the upsert has been
+        // accepted (committed), soft deleted accounts are not modified so nothing is published.
         accountDetailsRepository.upsertBySub(
             AccountDetailsUpsertRequest.builder()
                 .sub(sub)
-                .email(email)
-                .traineeId(traineeId)
+                .email(userDetails.getEmail())
+                .traineeId(userDetails.getTraineeId())
                 .forename(userDetails.getForenames())
                 .surname(userDetails.getSurname())
                 .build())
             .ifPresentOrElse(
-                account -> eventPublishService.publishAccountUpdateEvent(account.id(),
-                    account.sub(), account.email(), account.traineeId(), account.forename(),
-                    account.surname()),
+                result -> {
+                  result.displacedAccounts().forEach(this::publishAccountUpdateEvent);
+                  publishAccountUpdateEvent(result.account());
+                },
                 () -> log.info("Account details for user '{}' are deleted, skipping update.",
                     sub));
       }
       default -> log.warn("Received unexpected Cognito event '{}', ignoring.", eventName);
     }
+  }
+
+  /**
+   * Publish an account update event for the given account details.
+   *
+   * @param account The account details to publish.
+   */
+  private void publishAccountUpdateEvent(AccountDetails account) {
+    eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(), account.email(),
+        account.traineeId(), account.forename(), account.surname());
   }
 
   /**
@@ -647,8 +644,7 @@ public class UserAccountService {
             expiredDeletesPublished++;
           }
         } else {
-          eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
-              account.email(), account.traineeId(), account.forename(), account.surname());
+          publishAccountUpdateEvent(account);
           updatesPublished++;
         }
       }

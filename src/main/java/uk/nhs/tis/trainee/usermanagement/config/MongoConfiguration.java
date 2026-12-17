@@ -24,6 +24,8 @@ package uk.nhs.tis.trainee.usermanagement.config;
 import java.util.UUID;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.data.mongodb.MongoDatabaseFactory;
+import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.config.EnableMongoAuditing;
 import org.springframework.data.mongodb.core.mapping.event.BeforeConvertCallback;
 import uk.nhs.tis.trainee.usermanagement.model.UuidIdentifiedEntity;
@@ -45,5 +47,17 @@ public class MongoConfiguration {
   @Bean
   public BeforeConvertCallback<UuidIdentifiedEntity> accountEventBeforeConvertCallback() {
     return (entity, collection) -> entity.id() == null ? entity.withId(UUID.randomUUID()) : entity;
+  }
+
+  /**
+   * Create a transaction manager for multi-document MongoDB transactions. Transactions require a
+   * replica set (or DocumentDB 4.0+).
+   *
+   * @param databaseFactory The database factory to create transactional sessions from.
+   * @return The created transaction manager.
+   */
+  @Bean
+  public MongoTransactionManager transactionManager(MongoDatabaseFactory databaseFactory) {
+    return new MongoTransactionManager(databaseFactory);
   }
 }

@@ -23,11 +23,15 @@ package uk.nhs.tis.trainee.usermanagement.config;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.mockito.Mockito.mock;
 
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.MongoDatabaseFactory;
+import org.springframework.data.mongodb.MongoTransactionManager;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent;
 
 class MongoConfigurationTest {
@@ -58,5 +62,16 @@ class MongoConfigurationTest {
         .onBeforeConvert(event, "");
 
     assertThat("Unexpected event ID.", event.id(), is(uuid));
+  }
+
+  @Test
+  void shouldCreateTransactionManagerForDatabaseFactory() {
+    MongoDatabaseFactory databaseFactory = mock(MongoDatabaseFactory.class);
+
+    MongoTransactionManager transactionManager = configuration.transactionManager(
+        databaseFactory);
+
+    assertThat("Unexpected database factory.", transactionManager.getDatabaseFactory(),
+        sameInstance(databaseFactory));
   }
 }

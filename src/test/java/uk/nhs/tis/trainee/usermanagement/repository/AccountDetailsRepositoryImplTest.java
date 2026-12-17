@@ -25,7 +25,9 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -50,14 +52,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatcher;
 import org.mockito.InOrder;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertRequest;
+import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertResult;
 
 class AccountDetailsRepositoryImplTest {
 
@@ -69,15 +76,76 @@ class AccountDetailsRepositoryImplTest {
 
   private AccountDetailsRepositoryImpl repository;
   private MongoOperations mongoOperations;
+  private MongoTransactionManager transactionManager;
+  private SimpleTransactionStatus transactionStatus;
 
   @BeforeEach
   void setUp() {
     mongoOperations = mock(MongoOperations.class);
-    repository = new AccountDetailsRepositoryImpl(mongoOperations);
+    transactionManager = mock(MongoTransactionManager.class);
+    transactionStatus = new SimpleTransactionStatus();
+    when(transactionManager.getTransaction(any())).thenReturn(transactionStatus);
+    repository = new AccountDetailsRepositoryImpl(mongoOperations, transactionManager);
   }
 
   @Nested
   class UpsertBySub {
+
+    @Test
+    void shouldCommitTransactionWhenUpsertAccepted() {
+      AccountDetails account = AccountDetails.builder().sub(SUB).build();
+      when(mongoOperations.findAndModify(argThat(isActiveQuery()), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(account);
+
+      repository.upsertBySub(AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
+
+      InOrder inOrder = inOrder(transactionManager, mongoOperations);
+      inOrder.verify(transactionManager).getTransaction(any());
+      inOrder.verify(mongoOperations).findAndModify(argThat(isActiveQuery()), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class));
+      inOrder.verify(transactionManager).commit(transactionStatus);
+      verify(transactionManager, never()).rollback(any());
+      assertThat("Unexpected rollback only flag.", transactionStatus.isRollbackOnly(), is(false));
+    }
+
+    @Test
+    void shouldCheckEligibilityBeforeUnsettingStaleEmailAndUpserting() {
+      repository.upsertBySub(AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
+
+      ArgumentCaptor<Query> eligibilityQueryCaptor = ArgumentCaptor.captor();
+      InOrder inOrder = inOrder(mongoOperations);
+      inOrder.verify(mongoOperations).find(eligibilityQueryCaptor.capture(),
+          eq(AccountDetails.class));
+      inOrder.verify(mongoOperations).findAndModify(argThat(isStaleEmailQuery()),
+          any(Update.class), any(FindAndModifyOptions.class), eq(AccountDetails.class));
+      inOrder.verify(mongoOperations).upsert(any(Query.class), any(Update.class),
+          eq(AccountDetails.class));
+      inOrder.verify(mongoOperations).findAndModify(argThat(isActiveQuery()), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class));
+
+      assertDeletedSubsQuery(eligibilityQueryCaptor.getValue(), SUB);
+    }
+
+    @Test
+    void shouldRejectWithoutSideEffectsWhenAccountDeleted() {
+      when(mongoOperations.find(any(Query.class), eq(AccountDetails.class))).thenReturn(
+          List.of(AccountDetails.builder().sub(SUB).deleted(true).build()));
+
+      Optional<AccountDetailsUpsertResult> result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder()
+              .sub(SUB)
+              .email(EMAIL)
+              .traineeId(TRAINEE_ID)
+              .build());
+
+      assertThat("Unexpected upsert result.", result, is(Optional.empty()));
+      verify(mongoOperations, never()).findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class));
+      verify(mongoOperations, never()).updateMulti(any(Query.class), any(Update.class),
+          eq(AccountDetails.class));
+      verify(mongoOperations, never()).upsert(any(Query.class), any(Update.class),
+          eq(AccountDetails.class));
+    }
 
     @Test
     void shouldInsertIfAbsentThenUpdateIfActive() {
@@ -115,26 +183,69 @@ class AccountDetailsRepositoryImplTest {
     }
 
     @Test
-    void shouldReturnUpdatedAccountWhenActive() {
-      AccountDetails account = AccountDetails.builder().sub(SUB).build();
-      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+    void shouldReturnUpdatedAccountWithoutDisplacedAccountsWhenNoStaleEmail() {
+      AccountDetails account = AccountDetails.builder().sub(SUB).email(EMAIL).build();
+      when(mongoOperations.findAndModify(argThat(isActiveQuery()), any(Update.class),
           any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(account);
 
-      Optional<AccountDetails> result = repository.upsertBySub(
-          AccountDetailsUpsertRequest.builder().sub(SUB).build());
+      Optional<AccountDetailsUpsertResult> result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
 
-      assertThat("Unexpected upserted account.", result, is(Optional.of(account)));
+      assertThat("Unexpected upsert result.", result,
+          is(Optional.of(new AccountDetailsUpsertResult(account, List.of()))));
     }
 
     @Test
-    void shouldReturnEmptyWhenAccountDeleted() {
-      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+    void shouldReturnUpdatedAccountAndDisplacedAccountsWhenStaleEmail() {
+      AccountDetails displaced1 = AccountDetails.builder().sub("displaced-1").build();
+      AccountDetails displaced2 = AccountDetails.builder().sub("displaced-2").build();
+      when(mongoOperations.findAndModify(argThat(isStaleEmailQuery()), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class)))
+          .thenReturn(displaced1, displaced2, (AccountDetails) null);
+
+      AccountDetails account = AccountDetails.builder().sub(SUB).email(EMAIL).build();
+      when(mongoOperations.findAndModify(argThat(isActiveQuery()), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(account);
+
+      Optional<AccountDetailsUpsertResult> result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
+
+      assertThat("Unexpected upsert result.", result, is(Optional.of(
+          new AccountDetailsUpsertResult(account, List.of(displaced1, displaced2)))));
+    }
+
+    @Test
+    void shouldReturnEmptyAndRollBackEmailReassignmentWhenAccountNotUpdated() {
+      when(mongoOperations.findAndModify(argThat(isStaleEmailQuery()), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class)))
+          .thenReturn(AccountDetails.builder().sub("displaced").build(), (AccountDetails) null);
+      when(mongoOperations.findAndModify(argThat(isActiveQuery()), any(Update.class),
           any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(null);
 
-      Optional<AccountDetails> result = repository.upsertBySub(
-          AccountDetailsUpsertRequest.builder().sub(SUB).build());
+      Optional<AccountDetailsUpsertResult> result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
 
-      assertThat("Unexpected upserted account.", result, is(Optional.empty()));
+      assertThat("Unexpected upsert result.", result, is(Optional.empty()));
+      assertThat("Expected transaction to be rolled back.", transactionStatus.isRollbackOnly(),
+          is(true));
+    }
+
+    @Test
+    void shouldRollBackAndRethrowWhenUpsertFails() {
+      RuntimeException exception = new RuntimeException("upsert error");
+      when(mongoOperations.upsert(any(Query.class), any(Update.class), eq(AccountDetails.class)))
+          .thenThrow(exception);
+
+      AccountDetailsUpsertRequest request = AccountDetailsUpsertRequest.builder()
+          .sub(SUB)
+          .email(EMAIL)
+          .build();
+      RuntimeException thrown = assertThrows(RuntimeException.class,
+          () -> repository.upsertBySub(request));
+
+      assertThat("Unexpected exception.", thrown, is(exception));
+      verify(transactionManager).rollback(transactionStatus);
+      verify(transactionManager, never()).commit(any());
     }
 
     @ParameterizedTest
@@ -173,10 +284,11 @@ class AccountDetailsRepositoryImplTest {
 
       ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.captor();
       ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.captor();
-      verify(mongoOperations).updateMulti(queryCaptor.capture(), updateCaptor.capture(),
-          eq(AccountDetails.class));
+      ArgumentCaptor<FindAndModifyOptions> optionsCaptor = ArgumentCaptor.captor();
+      verify(mongoOperations, times(2)).findAndModify(queryCaptor.capture(),
+          updateCaptor.capture(), optionsCaptor.capture(), eq(AccountDetails.class));
 
-      Document query = queryCaptor.getValue().getQueryObject();
+      Document query = queryCaptor.getAllValues().get(0).getQueryObject();
       assertThat("Unexpected query keys.", query.keySet(), containsInAnyOrder("sub", "email"));
       assertThat("Unexpected query.", query.get("email"), is(EMAIL));
 
@@ -185,7 +297,7 @@ class AccountDetailsRepositoryImplTest {
           containsInAnyOrder("$ne"));
       assertThat("Unexpected sub condition.", subCondition.get("$ne"), is(SUB));
 
-      Document update = updateCaptor.getValue().getUpdateObject();
+      Document update = updateCaptor.getAllValues().get(0).getUpdateObject();
       assertThat("Unexpected update keys.", update.keySet(),
           containsInAnyOrder("$unset", "$set"));
 
@@ -196,6 +308,10 @@ class AccountDetailsRepositoryImplTest {
       assertThat("Unexpected set keys.", set.keySet(), containsInAnyOrder("lastModified"));
       assertThat("lastModified should be an instant-like value.", set.get("lastModified"),
           is(notNullValue()));
+
+      FindAndModifyOptions options = optionsCaptor.getAllValues().get(0);
+      assertThat("Unexpected upsert option.", options.isUpsert(), is(false));
+      assertThat("Unexpected returnNew option.", options.isReturnNew(), is(true));
     }
 
     @ParameterizedTest
@@ -209,6 +325,8 @@ class AccountDetailsRepositoryImplTest {
 
       repository.upsertBySub(request);
 
+      verify(mongoOperations, never()).findAndModify(argThat(isStaleEmailQuery()),
+          any(Update.class), any(FindAndModifyOptions.class), eq(AccountDetails.class));
       verify(mongoOperations, never()).updateMulti(any(Query.class), any(Update.class),
           eq(AccountDetails.class));
     }
@@ -381,13 +499,105 @@ class AccountDetailsRepositoryImplTest {
       verify(mongoOperations, never()).updateMulti(any(Query.class), any(Update.class),
           eq(AccountDetails.class));
     }
+
+    @Test
+    void shouldCheckEligibilityBeforeUnsettingStaleEmailsAndUpsertingInTransaction() {
+      BulkOperations bulkOperations = mock(BulkOperations.class);
+      when(mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
+          AccountDetails.class)).thenReturn(bulkOperations);
+
+      repository.bulkUpsertBySub(List.of(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build(),
+          AccountDetailsUpsertRequest.builder().sub("sub-2").email("test2@example.com").build()));
+
+      ArgumentCaptor<Query> eligibilityQueryCaptor = ArgumentCaptor.captor();
+      InOrder inOrder = inOrder(transactionManager, mongoOperations, bulkOperations);
+      inOrder.verify(transactionManager).getTransaction(any());
+      inOrder.verify(mongoOperations).find(eligibilityQueryCaptor.capture(),
+          eq(AccountDetails.class));
+      inOrder.verify(mongoOperations).updateMulti(any(Query.class), any(Update.class),
+          eq(AccountDetails.class));
+      inOrder.verify(bulkOperations).execute();
+      inOrder.verify(transactionManager).commit(transactionStatus);
+      verify(transactionManager, never()).rollback(any());
+
+      assertDeletedSubsQuery(eligibilityQueryCaptor.getValue(), SUB, "sub-2");
+    }
+
+    @Test
+    void shouldNotUnsetStaleEmailForDeletedAccountRequests() {
+      BulkOperations bulkOperations = mock(BulkOperations.class);
+      when(mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
+          AccountDetails.class)).thenReturn(bulkOperations);
+      when(mongoOperations.find(any(Query.class), eq(AccountDetails.class))).thenReturn(
+          List.of(AccountDetails.builder().sub(SUB).deleted(true).build()));
+
+      repository.bulkUpsertBySub(List.of(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build(),
+          AccountDetailsUpsertRequest.builder().sub("sub-2").email("test2@example.com").build()));
+
+      ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.captor();
+      verify(mongoOperations).updateMulti(queryCaptor.capture(), any(Update.class),
+          eq(AccountDetails.class));
+
+      Document query = queryCaptor.getValue().getQueryObject();
+      Document emailCondition = query.get("email", Document.class);
+      assertThat("Unexpected email condition.", (Collection<?>) emailCondition.get("$in"),
+          containsInAnyOrder("test2@example.com"));
+
+      Document subCondition = query.get("sub", Document.class);
+      assertThat("Unexpected sub condition.", (Collection<?>) subCondition.get("$nin"),
+          containsInAnyOrder("sub-2"));
+    }
+
+    @Test
+    void shouldNotUnsetStaleEmailWhenAllRequestedAccountsDeleted() {
+      BulkOperations bulkOperations = mock(BulkOperations.class);
+      when(mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
+          AccountDetails.class)).thenReturn(bulkOperations);
+      when(mongoOperations.find(any(Query.class), eq(AccountDetails.class))).thenReturn(
+          List.of(AccountDetails.builder().sub(SUB).deleted(true).build()));
+
+      AccountDetailsUpsertRequest request = AccountDetailsUpsertRequest.builder()
+          .sub(SUB)
+          .email(EMAIL)
+          .build();
+      repository.bulkUpsertBySub(List.of(request));
+
+      verify(mongoOperations, never()).updateMulti(any(Query.class), any(Update.class),
+          eq(AccountDetails.class));
+
+      // The insert and active update queries never modify the soft deleted account.
+      ArgumentCaptor<Query> updateQueryCaptor = ArgumentCaptor.captor();
+      verify(bulkOperations).updateOne(updateQueryCaptor.capture(), any(Update.class));
+      assertActiveQueryBySub(updateQueryCaptor.getValue(), SUB);
+      verify(bulkOperations).execute();
+    }
+
+    @Test
+    void shouldRollBackAndRethrowWhenBulkUpsertFails() {
+      BulkOperations bulkOperations = mock(BulkOperations.class);
+      when(mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
+          AccountDetails.class)).thenReturn(bulkOperations);
+      RuntimeException exception = new RuntimeException("bulk error");
+      when(bulkOperations.execute()).thenThrow(exception);
+
+      List<AccountDetailsUpsertRequest> requests = List.of(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).build());
+      RuntimeException thrown = assertThrows(RuntimeException.class,
+          () -> repository.bulkUpsertBySub(requests));
+
+      assertThat("Unexpected exception.", thrown, is(exception));
+      verify(transactionManager).rollback(transactionStatus);
+      verify(transactionManager, never()).commit(any());
+    }
   }
 
   @Nested
   class SoftDeleteBySub {
 
     @Test
-    void shouldSoftDeleteActiveAccountBySub() {
+    void shouldSoftDeleteActiveAccountOrInsertTombstoneBySub() {
       repository.softDeleteBySub(SUB);
 
       ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.captor();
@@ -406,32 +616,81 @@ class AccountDetailsRepositoryImplTest {
       assertThat("Unexpected deleted condition.", deletedCondition.get("$ne"), is(true));
 
       FindAndModifyOptions options = optionsCaptor.getValue();
-      assertThat("Unexpected upsert option.", options.isUpsert(), is(false));
+      assertThat("Expected upsert option.", options.isUpsert(), is(true));
       assertThat("Expected returnNew option.", options.isReturnNew(), is(true));
 
-      assertSoftDeleteUpdate(updateCaptor.getValue());
+      Document update = new Document(updateCaptor.getValue().getUpdateObject());
+      Document setOnInsert = (Document) update.remove("$setOnInsert");
+      assertThat("Unexpected insert keys.", setOnInsert.keySet(),
+          containsInAnyOrder("_id", "_class"));
+      assertThat("Unexpected insert id.", setOnInsert.get("_id"), notNullValue());
+      assertThat("Unexpected insert class.", setOnInsert.get("_class"),
+          is(AccountDetails.class.getName()));
+      assertSoftDeleteUpdate(update);
     }
 
     @Test
-    void shouldReturnSoftDeletedAccountWhenFound() {
+    void shouldReturnSoftDeletedAccountOrTombstone() {
       AccountDetails account = AccountDetails.builder().sub(SUB).deleted(true).build();
       when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
           any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(account);
 
-      Optional<AccountDetails> result = repository.softDeleteBySub(SUB);
+      AccountDetails result = repository.softDeleteBySub(SUB);
 
-      assertThat("Unexpected result presence.", result.isPresent(), is(true));
-      assertThat("Unexpected result.", result.get(), is(account));
+      assertThat("Unexpected result.", result, is(account));
+      verify(mongoOperations, never()).findOne(any(Query.class), eq(AccountDetails.class));
     }
 
     @Test
-    void shouldReturnEmptyWhenActiveAccountNotFound() {
+    void shouldReturnExistingDeletedAccountUnchangedWhenAlreadyDeleted() {
       when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
-          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenReturn(null);
+          any(FindAndModifyOptions.class), eq(AccountDetails.class)))
+          .thenThrow(new DuplicateKeyException("duplicate sub"));
+      AccountDetails deleted = AccountDetails.builder().sub(SUB).deleted(true).build();
+      when(mongoOperations.findOne(any(Query.class), eq(AccountDetails.class)))
+          .thenReturn(deleted);
 
-      Optional<AccountDetails> result = repository.softDeleteBySub(SUB);
+      AccountDetails result = repository.softDeleteBySub(SUB);
 
-      assertThat("Unexpected result presence.", result.isPresent(), is(false));
+      assertThat("Unexpected result.", result, is(deleted));
+      verify(mongoOperations).findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class));
+
+      ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.captor();
+      verify(mongoOperations).findOne(queryCaptor.capture(), eq(AccountDetails.class));
+      Document query = queryCaptor.getValue().getQueryObject();
+      assertThat("Unexpected query keys.", query.keySet(), containsInAnyOrder("sub", "deleted"));
+      assertThat("Unexpected query sub.", query.get("sub"), is(SUB));
+      assertThat("Unexpected query deleted.", query.get("deleted"), is(true));
+    }
+
+    @Test
+    void shouldRetrySoftDeleteWhenActiveAccountInsertedConcurrently() {
+      AccountDetails account = AccountDetails.builder().sub(SUB).deleted(true).build();
+      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class)))
+          .thenThrow(new DuplicateKeyException("duplicate sub"))
+          .thenReturn(account);
+
+      AccountDetails result = repository.softDeleteBySub(SUB);
+
+      assertThat("Unexpected result.", result, is(account));
+      verify(mongoOperations, times(2)).findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class));
+    }
+
+    @Test
+    void shouldThrowWhenSoftDeleteRetriesExhausted() {
+      DuplicateKeyException exception = new DuplicateKeyException("duplicate sub");
+      when(mongoOperations.findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class))).thenThrow(exception);
+
+      DuplicateKeyException thrown = assertThrows(DuplicateKeyException.class,
+          () -> repository.softDeleteBySub(SUB));
+
+      assertThat("Unexpected exception.", thrown, is(exception));
+      verify(mongoOperations, times(2)).findAndModify(any(Query.class), any(Update.class),
+          any(FindAndModifyOptions.class), eq(AccountDetails.class));
     }
   }
 
@@ -470,8 +729,49 @@ class AccountDetailsRepositoryImplTest {
       assertThat("Unexpected lastModified condition.", lastModifiedCondition.get("$lt"),
           is(timestamp));
 
-      assertSoftDeleteUpdate(updateCaptor.getValue());
+      assertSoftDeleteUpdate(updateCaptor.getValue().getUpdateObject());
     }
+  }
+
+  /**
+   * Match queries for active accounts, i.e. excluding soft deleted accounts.
+   *
+   * @return The query matcher.
+   */
+  private static ArgumentMatcher<Query> isActiveQuery() {
+    return query -> query != null
+        && new Document("$ne", true).equals(query.getQueryObject().get("deleted"));
+  }
+
+  /**
+   * Match queries for other accounts linked to a reassigned email.
+   *
+   * @return The query matcher.
+   */
+  private static ArgumentMatcher<Query> isStaleEmailQuery() {
+    return query -> query != null && query.getQueryObject().containsKey("email");
+  }
+
+  /**
+   * Assert that the given query finds the soft deleted accounts for the given subs.
+   *
+   * @param query The query to verify.
+   * @param subs  The expected subs.
+   */
+  private static void assertDeletedSubsQuery(Query query, Object... subs) {
+    Document queryObject = query.getQueryObject();
+    assertThat("Unexpected query keys.", queryObject.keySet(),
+        containsInAnyOrder("sub", "deleted"));
+    assertThat("Unexpected query deleted condition.", queryObject.get("deleted"), is(true));
+
+    Document subCondition = queryObject.get("sub", Document.class);
+    assertThat("Unexpected sub condition keys.", subCondition.keySet(),
+        containsInAnyOrder("$in"));
+    assertThat("Unexpected sub condition.", (Collection<?>) subCondition.get("$in"),
+        containsInAnyOrder(subs));
+
+    assertThat("Unexpected query fields.", query.getFieldsObject().keySet(),
+        containsInAnyOrder("sub"));
   }
 
   /**
@@ -565,10 +865,9 @@ class AccountDetailsRepositoryImplTest {
   /**
    * Assert that the given update marks the account as deleted and removes personal details.
    *
-   * @param update The update to verify.
+   * @param updateObject The update document to verify.
    */
-  private static void assertSoftDeleteUpdate(Update update) {
-    Document updateObject = update.getUpdateObject();
+  private static void assertSoftDeleteUpdate(Document updateObject) {
     assertThat("Unexpected update keys.", updateObject.keySet(),
         containsInAnyOrder("$set", "$unset"));
 

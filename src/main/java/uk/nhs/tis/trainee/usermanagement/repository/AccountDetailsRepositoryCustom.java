@@ -38,20 +38,28 @@ public interface AccountDetailsRepositoryCustom {
    * Upsert (update or insert) account details based on the provided
    * {@link AccountDetailsUpsertRequest} object. If an active account with the same sub exists, it
    * will be updated; if no account exists, a new account will be created. Soft deleted accounts are
-   * never modified. Any existing accounts linked to one of the request email will have their email
-   * unset.
+   * never modified.
+   *
+   * <p>Any other accounts linked to the request email will have their email unset, but only when
+   * the upsert is accepted. The eligibility check, email reassignment and upsert are performed in a
+   * single transaction, so a rejected upsert (including one rejected due to a concurrent deletion)
+   * has no side effects on other accounts.
    *
    * @param upsertRequest The account details to upsert.
-   * @return The upserted account details, empty if the account is soft deleted.
+   * @return The upsert result, empty if the account is soft deleted.
    */
-  Optional<AccountDetails> upsertBySub(AccountDetailsUpsertRequest upsertRequest);
+  Optional<AccountDetailsUpsertResult> upsertBySub(AccountDetailsUpsertRequest upsertRequest);
 
   /**
    * Bulk upsert (update or insert) account details based on the provided list of
    * {@link AccountDetailsUpsertRequest} objects. If an active account with the same sub exists, it
    * will be updated; if no account exists, a new account will be created. Soft deleted accounts are
-   * never modified. Any existing accounts linked to one of the request emails will have their email
-   * unset.
+   * never modified.
+   *
+   * <p>Any other accounts linked to an email of an accepted (not soft deleted) request will have
+   * their email unset. The eligibility checks, email reassignments and upserts are performed in a
+   * single transaction, so rejected upserts (including those rejected due to a concurrent deletion)
+   * have no side effects on other accounts.
    *
    * @param upsertRequests The list of account details to upsert.
    * @return The result of the bulk write operation.
@@ -59,14 +67,17 @@ public interface AccountDetailsRepositoryCustom {
   BulkWriteResult bulkUpsertBySub(List<AccountDetailsUpsertRequest> upsertRequests);
 
   /**
-   * Soft delete the active account details for the given sub. The account is marked as deleted,
+   * Soft delete the account details for the given sub. An active account is marked as deleted,
    * personal details (email and names) are removed and the sub and trainee ID are retained.
-   * Accounts which are already deleted are not modified.
+   *
+   * <p>If no account exists, a deleted tombstone is inserted so that in-flight (stale) creates or
+   * reconciliations can not later insert the account as active. Accounts which are already deleted
+   * are not modified, so their deletion timestamp is retained.
    *
    * @param sub The sub of the account to soft delete.
-   * @return The soft deleted account details, empty if no active account was found.
+   * @return The soft deleted account details, whether newly or previously deleted.
    */
-  Optional<AccountDetails> softDeleteBySub(String sub);
+  AccountDetails softDeleteBySub(String sub);
 
   /**
    * Soft delete all active account details that were last modified before the given timestamp.
@@ -91,6 +102,18 @@ public interface AccountDetailsRepositoryCustom {
   @Builder
   record AccountDetailsUpsertRequest(String sub, String email, String traineeId, String forename,
                                      String surname) {
+
+  }
+
+  /**
+   * Record representing the result of an accepted upsert.
+   *
+   * @param account           The upserted account details.
+   * @param displacedAccounts Other accounts which had their email unset, as it was reassigned to
+   *                          the upserted account.
+   */
+  record AccountDetailsUpsertResult(AccountDetails account,
+                                    List<AccountDetails> displacedAccounts) {
 
   }
 }
