@@ -28,11 +28,6 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.spy;
 import static org.springframework.data.domain.Sort.Direction.ASC;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -47,7 +42,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.bson.Document;
@@ -60,9 +54,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.data.mongo.DataMongoTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.annotation.Import;
-import org.springframework.dao.DataAccessException;
-import org.springframework.data.mongodb.MongoTransactionManager;
-import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.index.IndexField;
 import org.springframework.data.mongodb.core.index.IndexInfo;
@@ -207,9 +198,6 @@ class AccountDetailsRepositoryIntegrationTest {
 
     @Autowired
     private AccountDetailsRepository repository;
-
-    @Autowired
-    private MongoTransactionManager transactionManager;
 
     @Test
     void shouldPopulateMetadataOnUpsertInsert() {
@@ -392,7 +380,9 @@ class AccountDetailsRepositoryIntegrationTest {
       template.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
           Update.update("lastModified", past), AccountDetails.class);
 
-      final AccountDetails result = repository.softDeleteBySub(SUB);
+      Optional<AccountDetails> result = repository.softDeleteBySub(SUB);
+
+      assertThat("Expected soft deleted account.", result.isPresent(), is(true));
 
       AccountDetails stored = repository.findById(inserted.id()).orElseThrow();
       assertThat("Unexpected deleted flag.", stored.deleted(), is(true));
@@ -403,8 +393,7 @@ class AccountDetailsRepositoryIntegrationTest {
       assertThat("Unexpected surname.", stored.surname(), nullValue());
       assertThat("lastModified should be updated.", stored.lastModified().isAfter(past),
           is(true));
-      assertThat("Unexpected returned account.", result, is(stored));
-      assertThat("Unexpected account count.", repository.count(), is(1L));
+      assertThat("Unexpected returned account.", result.get(), is(stored));
     }
 
     @Test
@@ -417,121 +406,20 @@ class AccountDetailsRepositoryIntegrationTest {
       Instant past = Instant.now().minus(Duration.ofDays(30)).truncatedTo(ChronoUnit.MILLIS);
       template.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
           Update.update("lastModified", past), AccountDetails.class);
-      AccountDetails deleted = repository.findBySub(SUB).orElseThrow();
 
-      AccountDetails result = repository.softDeleteBySub(SUB);
+      Optional<AccountDetails> result = repository.softDeleteBySub(SUB);
 
-      assertThat("Expected existing deletion to be returned.", result, is(deleted));
+      assertThat("Expected no account to be soft deleted.", result.isPresent(), is(false));
       AccountDetails stored = repository.findBySub(SUB).orElseThrow();
-      assertThat("Expected existing deletion to be unchanged.", stored, is(deleted));
       assertThat("lastModified should not be updated.", stored.lastModified(), is(past));
-      assertThat("Unexpected account count.", repository.count(), is(1L));
     }
 
     @Test
-    void shouldInsertTombstoneWhenSoftDeletingMissingSub() {
-      final Instant before = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    void shouldReturnEmptyWhenSoftDeletingMissingSub() {
+      Optional<AccountDetails> result = repository.softDeleteBySub(SUB);
 
-      AccountDetails result = repository.softDeleteBySub(SUB);
-
-      AccountDetails stored = repository.findBySub(SUB).orElseThrow();
-      assertThat("Unexpected returned tombstone.", result, is(stored));
-      assertThat("Unexpected id.", stored.id(), notNullValue());
-      assertThat("Unexpected deleted flag.", stored.deleted(), is(true));
-      assertThat("Unexpected email.", stored.email(), nullValue());
-      assertThat("Unexpected trainee ID.", stored.traineeId(), nullValue());
-      assertThat("Unexpected forename.", stored.forename(), nullValue());
-      assertThat("Unexpected surname.", stored.surname(), nullValue());
-      assertThat("Unexpected lastModified.", stored.lastModified().isBefore(before), is(false));
-      assertThat("Unexpected account count.", repository.count(), is(1L));
-    }
-
-    @Test
-    void shouldNotResetTombstoneTimestampWhenSoftDeletingMissingSubAgain() {
-      AccountDetails tombstone = repository.softDeleteBySub(SUB);
-      Instant past = Instant.now().minus(Duration.ofDays(30)).truncatedTo(ChronoUnit.MILLIS);
-      template.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
-          Update.update("lastModified", past), AccountDetails.class);
-
-      AccountDetails result = repository.softDeleteBySub(SUB);
-
-      assertThat("Unexpected tombstone id.", result.id(), is(tombstone.id()));
-      assertThat("lastModified should not be updated.", result.lastModified(), is(past));
-      assertThat("Unexpected account count.", repository.count(), is(1L));
-    }
-
-    @Test
-    void shouldNotInsertActiveAccountOnUpsertAfterDeleteBeforeFirstUpsert() {
-      AccountDetails tombstone = repository.softDeleteBySub(SUB);
-      AccountDetails active = insertActiveAccountWithEmail();
-
-      Optional<AccountDetailsUpsertResult> result = repository.upsertBySub(
-          AccountDetailsUpsertRequest.builder()
-              .sub(SUB).email(EMAIL).traineeId(TRAINEE_ID).forename("F").surname("S").build());
-
-      assertThat("Unexpected upsert result.", result.isPresent(), is(false));
-      assertThat("Expected tombstone to be unchanged.",
-          repository.findBySub(SUB).orElseThrow(), is(tombstone));
-      assertThat("Expected active account to be unchanged.",
-          repository.findById(active.id()).orElseThrow(), is(active));
-    }
-
-    @Test
-    void shouldNotInsertActiveAccountOnBulkUpsertAfterDeleteBeforeFirstUpsert() {
-      final AccountDetails tombstone = repository.softDeleteBySub(SUB);
-      final AccountDetails active = insertActiveAccountWithEmail();
-
-      BulkWriteResult result = repository.bulkUpsertBySub(List.of(
-          AccountDetailsUpsertRequest.builder()
-              .sub(SUB).email(EMAIL).traineeId(TRAINEE_ID).forename("F").surname("S").build()));
-
-      assertThat("Unexpected inserted count.", result.getUpserts().size(), is(0));
-      assertThat("Unexpected modified count.", result.getModifiedCount(), is(0));
-      assertThat("Expected tombstone to be unchanged.",
-          repository.findBySub(SUB).orElseThrow(), is(tombstone));
-      assertThat("Expected active account to be unchanged.",
-          repository.findById(active.id()).orElseThrow(), is(active));
-    }
-
-    @Test
-    void shouldRollBackInsertWhenDeletedBeforeFirstUpsertConcurrently() {
-      AccountDetails active = insertActiveAccountWithEmail();
-
-      AccountDetailsRepositoryImpl concurrentRepository = new AccountDetailsRepositoryImpl(
-          softDeleteAfterEligibilityCheck(), transactionManager);
-
-      AccountDetailsUpsertRequest request = AccountDetailsUpsertRequest.builder()
-          .sub(SUB).email(EMAIL).traineeId(TRAINEE_ID).build();
-      assertThrows(DataAccessException.class, () -> concurrentRepository.upsertBySub(request));
-
-      assertThat("Expected active account to be unchanged.",
-          repository.findById(active.id()).orElseThrow(), is(active));
-      AccountDetails tombstone = repository.findBySub(SUB).orElseThrow();
-      assertThat("Unexpected deleted flag.", tombstone.deleted(), is(true));
-      assertThat("Unexpected tombstone email.", tombstone.email(), nullValue());
-      assertThat("Unexpected tombstone trainee ID.", tombstone.traineeId(), nullValue());
-      assertThat("Unexpected account count.", repository.count(), is(2L));
-    }
-
-    @Test
-    void shouldRollBackBulkInsertWhenDeletedBeforeFirstUpsertConcurrently() {
-      AccountDetails active = insertActiveAccountWithEmail();
-
-      AccountDetailsRepositoryImpl concurrentRepository = new AccountDetailsRepositoryImpl(
-          softDeleteAfterEligibilityCheck(), transactionManager);
-
-      List<AccountDetailsUpsertRequest> requests = List.of(
-          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).traineeId(TRAINEE_ID)
-              .build());
-      assertThrows(DataAccessException.class,
-          () -> concurrentRepository.bulkUpsertBySub(requests));
-
-      assertThat("Expected active account to be unchanged.",
-          repository.findById(active.id()).orElseThrow(), is(active));
-      AccountDetails tombstone = repository.findBySub(SUB).orElseThrow();
-      assertThat("Unexpected deleted flag.", tombstone.deleted(), is(true));
-      assertThat("Unexpected tombstone trainee ID.", tombstone.traineeId(), nullValue());
-      assertThat("Unexpected account count.", repository.count(), is(2L));
+      assertThat("Expected no account to be soft deleted.", result.isPresent(), is(false));
+      assertThat("Unexpected account count.", repository.count(), is(0L));
     }
 
     @Test
@@ -588,19 +476,22 @@ class AccountDetailsRepositoryIntegrationTest {
     }
 
     @Test
-    void shouldReturnDisplacedAccountsOnUpsertWhenEmailReassigned() {
-      AccountDetails other = template.insert(AccountDetails.builder()
-          .sub("other-sub").email(EMAIL).traineeId("other-trainee").forename("O").build());
+    void shouldReassignEmailToExistingAccountOnUpsert() {
+      template.insert(AccountDetails.builder().sub(SUB).email("old@example.com").build());
+      final AccountDetails owner = insertActiveAccountWithEmail();
 
       Optional<AccountDetailsUpsertResult> result = repository.upsertBySub(
           AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).traineeId(TRAINEE_ID)
               .build());
 
-      AccountDetails storedOther = repository.findById(other.id()).orElseThrow();
-      assertThat("Unexpected displaced email.", storedOther.email(), nullValue());
-      assertThat("Unexpected displaced accounts.", result.orElseThrow().displacedAccounts(),
-          is(List.of(storedOther)));
-      assertThat("Unexpected upserted email.", result.get().account().email(), is(EMAIL));
+      assertThat("Unexpected upserted email.", result.orElseThrow().account().email(), is(EMAIL));
+      AccountDetails storedOwner = repository.findById(owner.id()).orElseThrow();
+      assertThat("Unexpected previous owner email.", storedOwner.email(), nullValue());
+
+      List<AccountDetails> displaced = result.get().displacedAccounts();
+      assertThat("Unexpected displaced account count.", displaced, hasSize(1));
+      assertThat("Unexpected displaced account.", displaced.get(0).id(), is(owner.id()));
+      assertThat("Unexpected displaced email.", displaced.get(0).email(), nullValue());
     }
 
     @Test
@@ -620,7 +511,7 @@ class AccountDetailsRepositoryIntegrationTest {
     @Test
     void shouldNotUnsetReusedEmailOfActiveAccountOnUpsertOfDeletedAccount() {
       insertDeletedAccount();
-      AccountDetails active = insertActiveAccountWithEmail();
+      final AccountDetails active = insertActiveAccountWithEmail();
 
       Optional<AccountDetailsUpsertResult> result = repository.upsertBySub(
           AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).traineeId(TRAINEE_ID)
@@ -629,25 +520,6 @@ class AccountDetailsRepositoryIntegrationTest {
       assertThat("Unexpected upsert result.", result.isPresent(), is(false));
       assertThat("Expected active account to be unchanged.",
           repository.findById(active.id()).orElseThrow(), is(active));
-    }
-
-    @Test
-    void shouldRollBackEmailReassignmentWhenAccountDeletedConcurrentlyDuringUpsert() {
-      template.insert(AccountDetails.builder().sub(SUB).traineeId(TRAINEE_ID).build());
-      AccountDetails active = insertActiveAccountWithEmail();
-
-      AccountDetailsRepositoryImpl concurrentRepository = new AccountDetailsRepositoryImpl(
-          softDeleteAfterEligibilityCheck(), transactionManager);
-
-      AccountDetailsUpsertRequest request = AccountDetailsUpsertRequest.builder()
-          .sub(SUB).email(EMAIL).traineeId(TRAINEE_ID).build();
-      assertThrows(DataAccessException.class, () -> concurrentRepository.upsertBySub(request));
-
-      assertThat("Expected active account to be unchanged.",
-          repository.findById(active.id()).orElseThrow(), is(active));
-      AccountDetails deleted = repository.findBySub(SUB).orElseThrow();
-      assertThat("Unexpected deleted flag.", deleted.deleted(), is(true));
-      assertThat("Unexpected deleted email.", deleted.email(), nullValue());
     }
 
     @Test
@@ -701,27 +573,35 @@ class AccountDetailsRepositoryIntegrationTest {
     }
 
     @Test
-    void shouldRollBackEmailReassignmentWhenAccountDeletedConcurrentlyDuringBulkUpsert() {
-      template.insert(AccountDetails.builder().sub(SUB).traineeId(TRAINEE_ID).build());
-      AccountDetails active = insertActiveAccountWithEmail();
+    void shouldReassignEmailToExistingAccountOnBulkUpsert() {
+      template.insert(AccountDetails.builder().sub(SUB).email("old@example.com").build());
+      final AccountDetails owner = insertActiveAccountWithEmail();
 
-      AccountDetailsRepositoryImpl concurrentRepository = new AccountDetailsRepositoryImpl(
-          softDeleteAfterEligibilityCheck(), transactionManager);
-
-      List<AccountDetailsUpsertRequest> requests = List.of(
+      BulkWriteResult result = repository.bulkUpsertBySub(List.of(
           AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).traineeId(TRAINEE_ID)
-              .build(),
-          AccountDetailsUpsertRequest.builder().sub("new-sub").email("new@example.com").build());
-      assertThrows(DataAccessException.class,
-          () -> concurrentRepository.bulkUpsertBySub(requests));
+              .build()));
 
-      assertThat("Expected active account to be unchanged.",
-          repository.findById(active.id()).orElseThrow(), is(active));
-      assertThat("Expected new account insert to be rolled back.",
-          repository.findBySub("new-sub").isPresent(), is(false));
-      AccountDetails deleted = repository.findBySub(SUB).orElseThrow();
-      assertThat("Unexpected deleted flag.", deleted.deleted(), is(true));
-      assertThat("Unexpected deleted email.", deleted.email(), nullValue());
+      assertThat("Unexpected modified count.", result.getModifiedCount(), is(1));
+      assertThat("Unexpected stored email.", repository.findBySub(SUB).orElseThrow().email(),
+          is(EMAIL));
+      assertThat("Unexpected previous owner email.",
+          repository.findById(owner.id()).orElseThrow().email(), nullValue());
+    }
+
+    @Test
+    void shouldSwapEmailsWithinBatchOnBulkUpsert() {
+      template.insert(AccountDetails.builder().sub("sub-a").email("a@example.com").build());
+      template.insert(AccountDetails.builder().sub("sub-b").email("b@example.com").build());
+
+      BulkWriteResult result = repository.bulkUpsertBySub(List.of(
+          AccountDetailsUpsertRequest.builder().sub("sub-a").email("b@example.com").build(),
+          AccountDetailsUpsertRequest.builder().sub("sub-b").email("a@example.com").build()));
+
+      assertThat("Unexpected modified count.", result.getModifiedCount(), is(2));
+      assertThat("Unexpected email for account A.",
+          repository.findBySub("sub-a").orElseThrow().email(), is("b@example.com"));
+      assertThat("Unexpected email for account B.",
+          repository.findBySub("sub-b").orElseThrow().email(), is("a@example.com"));
     }
 
     @Test
@@ -795,24 +675,6 @@ class AccountDetailsRepositoryIntegrationTest {
           .sub("active-sub").email(EMAIL).traineeId("active-trainee").forename("A").surname("B")
           .build());
       return repository.findBySub("active-sub").orElseThrow();
-    }
-
-    /**
-     * Create MongoOperations which soft delete the test sub's account (or insert a tombstone if
-     * missing), outside the transaction, immediately after the upsert's eligibility check has read
-     * from the transaction snapshot.
-     *
-     * @return The MongoOperations simulating a concurrent deletion.
-     */
-    private MongoOperations softDeleteAfterEligibilityCheck() {
-      MongoTemplate concurrentTemplate = spy(template);
-      doAnswer(invocation -> {
-        Object result = invocation.callRealMethod();
-        // Run on another thread so the soft delete is not bound to the transaction.
-        CompletableFuture.runAsync(() -> repository.softDeleteBySub(SUB)).join();
-        return result;
-      }).when(concurrentTemplate).find(any(Query.class), eq(AccountDetails.class));
-      return concurrentTemplate;
     }
   }
 }

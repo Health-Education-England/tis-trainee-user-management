@@ -29,7 +29,6 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -300,58 +299,6 @@ class CognitoEventListenerIntegrationTest {
     inOrder.verify(eventPublishService).publishAccountUpdateEvent(account.id(), SUB, EMAIL,
         TRAINEE_ID, null, null);
     verifyNoMoreInteractions(eventPublishService);
-  }
-
-  @ParameterizedTest
-  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
-      "UpdateUserAttributes"})
-  void shouldNotInsertOrPublishUpdateWhenDeletedBeforeFirstUpsert(String eventName) {
-    // Simulate the delete event being handled, before the account details were ever stored, while
-    // the create/update event is getting the user details.
-    when(cognitoService.getUserDetails(SUB, false, false)).thenAnswer(invocation -> {
-      cognitoEventListener.handleCognitoEvent(buildEvent("AdminDeleteUser"));
-      return UserAccountDetailsDto.builder()
-          .id(SUB)
-          .email(EMAIL)
-          .traineeId(TRAINEE_ID)
-          .forenames("Stale")
-          .surname("Name")
-          .build();
-    });
-
-    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
-
-    assertThat("Unexpected account count.", mongoTemplate.count(new Query(), AccountDetails.class),
-        is(1L));
-    AccountDetails found = mongoTemplate.findOne(Query.query(Criteria.where("sub").is(SUB)),
-        AccountDetails.class);
-    assertThat("Expected deleted tombstone to be retained.", found, notNullValue());
-    assertThat("Unexpected deleted flag.", found.deleted(), is(true));
-    assertThat("Unexpected trainee ID.", found.traineeId(), nullValue());
-    assertThat("Unexpected email.", found.email(), nullValue());
-    assertThat("Unexpected forename.", found.forename(), nullValue());
-    assertThat("Unexpected surname.", found.surname(), nullValue());
-
-    verify(eventPublishService).publishAccountDeleteEvent(found.id());
-    verify(eventPublishService, never())
-        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
-  }
-
-  @ParameterizedTest
-  @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
-  void shouldNotResetTombstoneWhenDeleteEventRedelivered(String eventName) {
-    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
-    Instant past = Instant.now().minus(Duration.ofDays(30)).truncatedTo(ChronoUnit.MILLIS);
-    mongoTemplate.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
-        Update.update("lastModified", past), AccountDetails.class);
-
-    cognitoEventListener.handleCognitoEvent(buildEvent(eventName));
-
-    AccountDetails found = mongoTemplate.findOne(Query.query(Criteria.where("sub").is(SUB)),
-        AccountDetails.class);
-    assertThat("Unexpected deleted flag.", found.deleted(), is(true));
-    assertThat("lastModified should not be updated.", found.lastModified(), is(past));
-    verify(eventPublishService, times(2)).publishAccountDeleteEvent(found.id());
   }
 
   /**

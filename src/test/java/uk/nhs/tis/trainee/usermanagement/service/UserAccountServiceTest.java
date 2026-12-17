@@ -1194,6 +1194,21 @@ class UserAccountServiceTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
+  void shouldNotPublishDeleteEventWhenAccountNotFoundDuringDeleteEvent(String apiName) {
+    AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
+    CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
+
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1)).thenReturn(Optional.empty());
+    when(accountDetailsRepository.findBySub(USER_ID_1)).thenReturn(Optional.empty());
+
+    service.updateAccountDetails(event);
+
+    verify(accountDetailsRepository).softDeleteBySub(USER_ID_1);
+    verify(eventPublishService, never()).publishAccountDeleteEvent(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
   void shouldSoftDeleteAndPublishDeleteEventWhenAccountDeleted(String apiName) {
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
@@ -1205,7 +1220,8 @@ class UserAccountServiceTest {
         .traineeId(TRAINEE_ID_1)
         .deleted(true)
         .build();
-    when(accountDetailsRepository.softDeleteBySub(USER_ID_1)).thenReturn(deletedAccount);
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1))
+        .thenReturn(Optional.of(deletedAccount));
 
     service.updateAccountDetails(event);
 
@@ -1219,35 +1235,22 @@ class UserAccountServiceTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
-  void shouldPublishDeleteEventForTombstoneWhenAccountNotYetStored(String apiName) {
+  void shouldRepublishDeleteEventWhenAccountAlreadyDeleted(String apiName) {
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
 
-    UUID tombstoneId = UUID.randomUUID();
-    AccountDetails tombstone = AccountDetails.builder()
-        .id(tombstoneId)
+    UUID accountId = UUID.randomUUID();
+    AccountDetails deletedAccount = AccountDetails.builder()
+        .id(accountId)
         .sub(USER_ID_1)
         .deleted(true)
         .build();
-    when(accountDetailsRepository.softDeleteBySub(USER_ID_1)).thenReturn(tombstone);
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1)).thenReturn(Optional.empty());
+    when(accountDetailsRepository.findBySub(USER_ID_1)).thenReturn(Optional.of(deletedAccount));
 
     service.updateAccountDetails(event);
 
-    verify(eventPublishService).publishAccountDeleteEvent(tombstoneId);
-  }
-
-  @ParameterizedTest
-  @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
-  void shouldThrowWhenSoftDeleteFails(String apiName) {
-    AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
-    CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
-
-    when(accountDetailsRepository.softDeleteBySub(USER_ID_1))
-        .thenThrow(new RuntimeException("delete error"));
-
-    assertThrows(RuntimeException.class, () -> service.updateAccountDetails(event));
-
-    verifyNoInteractions(eventPublishService);
+    verify(eventPublishService).publishAccountDeleteEvent(accountId);
   }
 
   @ParameterizedTest
@@ -1262,7 +1265,8 @@ class UserAccountServiceTest {
         .sub(USER_ID_1)
         .deleted(true)
         .build();
-    when(accountDetailsRepository.softDeleteBySub(USER_ID_1)).thenReturn(deletedAccount);
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1))
+        .thenReturn(Optional.of(deletedAccount));
     doThrow(new RuntimeException("publish error")).when(eventPublishService)
         .publishAccountDeleteEvent(accountId);
 
@@ -1381,7 +1385,6 @@ class UserAccountServiceTest {
         .build();
     when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(userDetails);
 
-    // The displaced account is returned as stored, after its email was unset.
     AccountDetails displacedAccount = AccountDetails.builder()
         .id(UUID.randomUUID())
         .sub("old-sub")

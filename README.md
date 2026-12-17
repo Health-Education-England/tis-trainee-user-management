@@ -16,10 +16,6 @@ gradlew bootRun
 #### Pre-Requisites
 
 - A Cognito instance to connect to.
-- A MongoDB instance which supports multi-document transactions, i.e. a replica
-  set (or DocumentDB 4.0+). A local `mongo` container can be run as a
-  single-node replica set by starting it with `--replSet rs0` and running
-  `rs.initiate()` once.
 
 #### Environmental Variables
 

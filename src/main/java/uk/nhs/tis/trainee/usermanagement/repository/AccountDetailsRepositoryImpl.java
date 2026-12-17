@@ -24,23 +24,17 @@ package uk.nhs.tis.trainee.usermanagement.repository;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.result.UpdateResult;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
-import org.springframework.dao.DuplicateKeyException;
-import org.springframework.data.mongodb.MongoTransactionManager;
 import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
-import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.util.StringUtils;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 
 /**
@@ -58,114 +52,71 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
   private static final String LAST_MODIFIED_FIELD = "lastModified";
   private static final String CLASS_FIELD = "_class";
 
-  private static final int SOFT_DELETE_ATTEMPTS = 2;
-
   private final MongoOperations mongoOperations;
-  private final TransactionTemplate transactionTemplate;
 
   /**
    * Constructor for {@link AccountDetailsRepositoryImpl}.
    *
-   * @param mongoOperations    The MongoOperations instance used for database operations.
-   * @param transactionManager The transaction manager used to make multi-document changes atomic.
+   * @param mongoOperations The MongoOperations instance used for database operations.
    */
-  public AccountDetailsRepositoryImpl(MongoOperations mongoOperations,
-      MongoTransactionManager transactionManager) {
+  public AccountDetailsRepositoryImpl(MongoOperations mongoOperations) {
     this.mongoOperations = mongoOperations;
-    this.transactionTemplate = new TransactionTemplate(transactionManager);
   }
 
   @Override
   public Optional<AccountDetailsUpsertResult> upsertBySub(
       AccountDetailsUpsertRequest upsertRequest) {
-    // A transaction is used so that a concurrent soft delete of the target either happens before
-    // the eligibility check (rejected) or causes a write conflict that rolls back the email
-    // reassignment, rather than leaving other accounts modified by a rejected upsert.
-    return transactionTemplate.execute(status -> {
-      String sub = upsertRequest.sub();
+    String sub = upsertRequest.sub();
 
-      // Check eligibility first, so a rejected upsert has no side effects on other accounts.
-      if (!findDeletedSubs(List.of(sub)).isEmpty()) {
-        return Optional.empty();
-      }
+    // Soft deleted accounts are never modified, so check first to ensure a rejected upsert has no
+    // side effects on other accounts.
+    if (!findDeletedSubs(List.of(sub)).isEmpty()) {
+      return Optional.empty();
+    }
 
-      List<AccountDetails> displacedAccounts = unsetStaleEmail(sub, upsertRequest.email());
+    List<AccountDetails> displacedAccounts = unsetStaleEmail(sub, upsertRequest.email());
 
-      // Insert if absent, then update only if active, so soft deleted accounts are never modified.
-      Instant now = Instant.now();
-      mongoOperations.upsert(buildQueryBySub(sub), buildInsertUpdate(upsertRequest, now),
-          AccountDetails.class);
-      AccountDetails account = mongoOperations.findAndModify(buildActiveQueryBySub(sub),
-          buildActiveUpdate(upsertRequest, now), FindAndModifyOptions.options().returnNew(true),
-          AccountDetails.class);
-
-      if (account == null) {
-        // The account was found to be eligible, so never keep the email reassignment without it.
-        status.setRollbackOnly();
-        return Optional.empty();
-      }
-
-      return Optional.of(new AccountDetailsUpsertResult(account, displacedAccounts));
-    });
+    // Insert if absent, then update only if active, so soft deleted accounts are never modified.
+    Instant now = Instant.now();
+    mongoOperations.upsert(buildQueryBySub(sub), buildInsertUpdate(upsertRequest, now),
+        AccountDetails.class);
+    AccountDetails account = mongoOperations.findAndModify(buildActiveQueryBySub(sub),
+        buildActiveUpdate(upsertRequest, now), FindAndModifyOptions.options().returnNew(true),
+        AccountDetails.class);
+    return Optional.ofNullable(account)
+        .map(upserted -> new AccountDetailsUpsertResult(upserted, displacedAccounts));
   }
 
   @Override
   public BulkWriteResult bulkUpsertBySub(List<AccountDetailsUpsertRequest> upsertRequests) {
-    // A transaction is used so that a concurrent soft delete of a target either happens before
-    // the eligibility check (rejected) or causes a write conflict that rolls back the email
-    // reassignments, rather than leaving other accounts modified by a rejected upsert.
-    return transactionTemplate.execute(status -> {
-      // Check eligibility first, so rejected upserts have no side effects on other accounts.
-      Set<String> deletedSubs = findDeletedSubs(upsertRequests.stream()
-          .map(AccountDetailsUpsertRequest::sub)
-          .toList());
-      List<AccountDetailsUpsertRequest> eligibleRequests = upsertRequests.stream()
-          .filter(request -> !deletedSubs.contains(request.sub()))
-          .toList();
-      unsetStaleEmails(eligibleRequests);
+    // Soft deleted accounts are never modified, so exclude them to ensure rejected upserts have no
+    // side effects on other accounts.
+    Set<String> deletedSubs = findDeletedSubs(upsertRequests.stream()
+        .map(AccountDetailsUpsertRequest::sub)
+        .toList());
+    unsetStaleEmails(upsertRequests.stream()
+        .filter(request -> !deletedSubs.contains(request.sub()))
+        .toList());
 
-      // Perform bulk upsert operations for each request, the operations for a request are safe to
-      // execute in any order as the insert has no effect on existing (active or deleted) accounts.
-      BulkOperations bulkOps = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
-          AccountDetails.class);
+    // Perform bulk upsert operations for each request, the operations for a request are safe to
+    // execute in any order as the insert has no effect on existing (active or deleted) accounts.
+    BulkOperations bulkOps = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
+        AccountDetails.class);
 
-      Instant now = Instant.now();
-      upsertRequests.forEach(request -> {
-        bulkOps.upsert(buildQueryBySub(request.sub()), buildInsertUpdate(request, now));
-        bulkOps.updateOne(buildActiveQueryBySub(request.sub()), buildActiveUpdate(request, now));
-      });
-      return bulkOps.execute();
+    Instant now = Instant.now();
+    upsertRequests.forEach(request -> {
+      bulkOps.upsert(buildQueryBySub(request.sub()), buildInsertUpdate(request, now));
+      bulkOps.updateOne(buildActiveQueryBySub(request.sub()), buildActiveUpdate(request, now));
     });
+    return bulkOps.execute();
   }
 
   @Override
-  public AccountDetails softDeleteBySub(String sub) {
-    // Soft delete the active account, or insert a deleted tombstone if there is no account. If the
-    // account is already deleted the insert breaks the unique sub constraint, so it is unchanged.
-    Update update = buildSoftDeleteUpdate()
-        .setOnInsert(ID_FIELD, UUID.randomUUID())
-        .setOnInsert(CLASS_FIELD, AccountDetails.class.getName());
-    FindAndModifyOptions options = FindAndModifyOptions.options().upsert(true).returnNew(true);
-    DuplicateKeyException duplicateKeyException = null;
-
-    // A duplicate key means the account is deleted, or an active account was concurrently inserted
-    // in which case it is now present and will be matched on the next attempt.
-    for (int attempt = 0; attempt < SOFT_DELETE_ATTEMPTS; attempt++) {
-      try {
-        return mongoOperations.findAndModify(buildActiveQueryBySub(sub), update, options,
-            AccountDetails.class);
-      } catch (DuplicateKeyException e) {
-        duplicateKeyException = e;
-        AccountDetails deleted = mongoOperations.findOne(buildDeletedQueryBySub(sub),
-            AccountDetails.class);
-
-        if (deleted != null) {
-          return deleted;
-        }
-      }
-    }
-
-    throw duplicateKeyException;
+  public Optional<AccountDetails> softDeleteBySub(String sub) {
+    AccountDetails account = mongoOperations.findAndModify(buildActiveQueryBySub(sub),
+        buildSoftDeleteUpdate(), FindAndModifyOptions.options().returnNew(true),
+        AccountDetails.class);
+    return Optional.ofNullable(account);
   }
 
   @Override
@@ -184,7 +135,7 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @param subs The subs to check.
    * @return The subs of soft deleted accounts.
    */
-  private Set<String> findDeletedSubs(Collection<String> subs) {
+  private Set<String> findDeletedSubs(List<String> subs) {
     Query query = Query.query(Criteria.where(SUB_FIELD).in(subs).and(DELETED_FIELD).is(true));
     query.fields().include(SUB_FIELD);
     return mongoOperations.find(query, AccountDetails.class).stream()
@@ -201,47 +152,38 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @return The accounts which had their email unset.
    */
   private List<AccountDetails> unsetStaleEmail(String sub, String email) {
-    List<AccountDetails> displacedAccounts = new ArrayList<>();
-
-    if (StringUtils.hasLength(email)) {
-      Query query = Query.query(Criteria.where(EMAIL_FIELD).is(email).and(SUB_FIELD).ne(sub));
-      Update update = new Update().unset(EMAIL_FIELD).set(LAST_MODIFIED_FIELD, Instant.now());
-      FindAndModifyOptions options = FindAndModifyOptions.options().returnNew(true);
-
-      // Modified accounts no longer match the query, so repeat until no account is found.
-      AccountDetails displaced = mongoOperations.findAndModify(query, update, options,
-          AccountDetails.class);
-      while (displaced != null) {
-        displacedAccounts.add(displaced);
-        displaced = mongoOperations.findAndModify(query, update, options, AccountDetails.class);
-      }
+    if (email == null || email.isEmpty()) {
+      return List.of();
     }
 
-    return displacedAccounts;
+    Query query = Query.query(Criteria.where(EMAIL_FIELD).is(email).and(SUB_FIELD).ne(sub));
+    List<AccountDetails> displacedAccounts = mongoOperations.find(query, AccountDetails.class);
+    mongoOperations.updateMulti(query,
+        new Update().unset(EMAIL_FIELD).set(LAST_MODIFIED_FIELD, Instant.now()),
+        AccountDetails.class);
+    return displacedAccounts.stream()
+        .map(displaced -> displaced.withEmail(null))
+        .toList();
   }
 
   /**
    * Unset the email of any other accounts linked to one of the request emails, as they would break
-   * the unique constraint when reassigned to the requested accounts. The last modified timestamp is
-   * not updated, so accounts which no longer exist in Cognito are still soft deleted by
-   * reconciliation.
+   * the unique constraint when reassigned to the requested accounts. This includes requested
+   * accounts whose current email is reassigned to another requested account, e.g. a swap. The last
+   * modified timestamp is not updated, so accounts which no longer exist in Cognito are still soft
+   * deleted by reconciliation.
    *
    * @param requests The requests reassigning emails.
    */
   private void unsetStaleEmails(List<AccountDetailsUpsertRequest> requests) {
-    Set<String> requestEmails = requests.stream()
-        .map(AccountDetailsUpsertRequest::email)
-        .filter(StringUtils::hasLength)
-        .collect(Collectors.toSet());
+    List<Criteria> staleEmailCriteria = requests.stream()
+        .filter(request -> request.email() != null && !request.email().isEmpty())
+        .map(request -> Criteria.where(EMAIL_FIELD).is(request.email())
+            .and(SUB_FIELD).ne(request.sub()))
+        .toList();
 
-    if (!requestEmails.isEmpty()) {
-      Set<String> requestSubs = requests.stream()
-          .map(AccountDetailsUpsertRequest::sub)
-          .collect(Collectors.toSet());
-
-      mongoOperations.updateMulti(Query.query(Criteria
-              .where(EMAIL_FIELD).in(requestEmails)
-              .and(SUB_FIELD).nin(requestSubs)),
+    if (!staleEmailCriteria.isEmpty()) {
+      mongoOperations.updateMulti(Query.query(new Criteria().orOperator(staleEmailCriteria)),
           new Update().unset(EMAIL_FIELD), AccountDetails.class);
     }
   }
@@ -264,16 +206,6 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    */
   private Query buildActiveQueryBySub(String sub) {
     return Query.query(Criteria.where(SUB_FIELD).is(sub).and(DELETED_FIELD).ne(true));
-  }
-
-  /**
-   * Build a query matching the account with the given sub, only if it is soft deleted.
-   *
-   * @param sub The sub to match.
-   * @return The built {@link Query}.
-   */
-  private Query buildDeletedQueryBySub(String sub) {
-    return Query.query(Criteria.where(SUB_FIELD).is(sub).and(DELETED_FIELD).is(true));
   }
 
   /**
@@ -338,7 +270,7 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @param value  The value to set, if present.
    */
   private void setOnInsertIfPresent(Update update, String field, String value) {
-    if (StringUtils.hasLength(value)) {
+    if (value != null && !value.isEmpty()) {
       update.setOnInsert(field, value);
     }
   }
@@ -351,7 +283,7 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
    * @param value  The value to set, if present.
    */
   private void setOrUnset(Update update, String field, String value) {
-    if (StringUtils.hasLength(value)) {
+    if (value != null && !value.isEmpty()) {
       update.set(field, value);
     } else {
       update.unset(field);

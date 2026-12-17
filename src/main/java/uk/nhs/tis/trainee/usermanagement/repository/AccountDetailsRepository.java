@@ -52,6 +52,7 @@ public interface AccountDetailsRepository extends MongoRepository<AccountDetails
   @Query("{ 'traineeId': ?0, 'deleted': { $ne: true } }")
   Set<AccountDetails> findAllActiveByTraineeId(String traineeId);
 
+
   /**
    * Find account details for a given sub.
    *

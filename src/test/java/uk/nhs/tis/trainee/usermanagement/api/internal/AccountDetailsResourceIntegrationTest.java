@@ -244,7 +244,7 @@ class AccountDetailsResourceIntegrationTest {
 
     // Simulate the delete event being handled after Cognito was listed but before the upsert.
     when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenAnswer(invocation -> {
-      accountDetailsRepository.softDeleteBySub(DELETED_SUB);
+      accountDetailsRepository.softDeleteBySub(DELETED_SUB).orElseThrow();
       return staleResponse;
     });
 
@@ -259,42 +259,6 @@ class AccountDetailsResourceIntegrationTest {
     assertThat("Unexpected surname.", storedAccount.surname(), nullValue());
 
     verify(eventPublishService).publishAccountDeleteEvent(account.id());
-    verify(eventPublishService, never())
-        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
-  }
-
-  @Test
-  void shouldNotInsertAccountDeletedBeforeFirstStoredDuringReconciliation() throws Exception {
-    ListUsersResponse staleResponse = ListUsersResponse.builder()
-        .users(UserType.builder()
-            .attributes(
-                AttributeType.builder().name("sub").value(DELETED_SUB).build(),
-                AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
-                AttributeType.builder().name("custom:tisId").value(DELETED_TRAINEE_ID).build(),
-                AttributeType.builder().name("given_name").value("Deleted").build(),
-                AttributeType.builder().name("family_name").value("Trainee").build())
-            .build())
-        .build();
-
-    // Simulate the delete event for a never stored account being handled after Cognito was
-    // listed but before the upsert.
-    when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenAnswer(invocation -> {
-      accountDetailsRepository.softDeleteBySub(DELETED_SUB);
-      return staleResponse;
-    });
-
-    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
-        .andExpect(status().isNoContent());
-
-    assertThat("Unexpected account count.", accountDetailsRepository.count(), is(1L));
-    AccountDetails storedAccount = accountDetailsRepository.findBySub(DELETED_SUB).orElseThrow();
-    assertThat("Unexpected deleted flag.", storedAccount.deleted(), is(true));
-    assertThat("Unexpected trainee id.", storedAccount.traineeId(), nullValue());
-    assertThat("Unexpected email.", storedAccount.email(), nullValue());
-    assertThat("Unexpected forename.", storedAccount.forename(), nullValue());
-    assertThat("Unexpected surname.", storedAccount.surname(), nullValue());
-
-    verify(eventPublishService).publishAccountDeleteEvent(storedAccount.id());
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
   }
@@ -325,7 +289,7 @@ class AccountDetailsResourceIntegrationTest {
     // followed by the reconciliation failing on the next page.
     when(cognitoClient.listUsers(any(ListUsersRequest.class)))
         .thenAnswer(invocation -> {
-          accountDetailsRepository.softDeleteBySub(DELETED_SUB);
+          accountDetailsRepository.softDeleteBySub(DELETED_SUB).orElseThrow();
           return staleResponse;
         })
         .thenThrow(TooManyRequestsException.builder().message("Rate exceeded").build());
@@ -342,41 +306,6 @@ class AccountDetailsResourceIntegrationTest {
 
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
-  }
-
-  @Test
-  void shouldNotClearReusedEmailOfActiveAccountWhenReconcilingDeletedAccount() throws Exception {
-    Instant recentDeletion = Instant.now().minus(Duration.ofDays(1)).truncatedTo(MILLIS);
-    final AccountDetails deletedAccount = insertDeletedAccount(DELETED_SUB, recentDeletion);
-
-    // Recently modified, so retained by reconciliation even though it is not listed.
-    mongoTemplate.insert(AccountDetails.builder()
-        .sub(BUFFERED_SUB)
-        .email(EXISTING_EMAIL)
-        .traineeId(BUFFERED_TRAINEE_ID)
-        .build());
-    final AccountDetails activeAccount = accountDetailsRepository.findBySub(BUFFERED_SUB)
-        .orElseThrow();
-
-    // A stale listing still contains the deleted account with the since reused email.
-    when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenReturn(
-        ListUsersResponse.builder()
-            .users(UserType.builder()
-                .attributes(
-                    AttributeType.builder().name("sub").value(DELETED_SUB).build(),
-                    AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
-                    AttributeType.builder().name("custom:tisId").value(DELETED_TRAINEE_ID)
-                        .build())
-                .build())
-            .build());
-
-    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
-        .andExpect(status().isNoContent());
-
-    assertThat("Expected active account to be unchanged.",
-        accountDetailsRepository.findBySub(BUFFERED_SUB).orElseThrow(), is(activeAccount));
-    assertThat("Expected deleted account to be unchanged.",
-        accountDetailsRepository.findBySub(DELETED_SUB).orElseThrow(), is(deletedAccount));
   }
 
   @Test

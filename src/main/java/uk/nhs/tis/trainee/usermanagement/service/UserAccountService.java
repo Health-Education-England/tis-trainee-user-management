@@ -571,16 +571,18 @@ public class UserAccountService {
     switch (eventName) {
       case "AdminDeleteUser", "DeleteUser" -> {
         log.info("Soft deleting account details for user '{}'.", sub);
-        // A deleted tombstone is always retained, even if the account details were never stored,
-        // so stale creates are rejected. Previously deleted accounts are re-published unchanged.
-        AccountDetails account = accountDetailsRepository.softDeleteBySub(sub);
-        eventPublishService.publishAccountDeleteEvent(account.id());
+        // Fall back to an existing soft deleted account so redelivered events are re-published.
+        accountDetailsRepository.softDeleteBySub(sub)
+            .or(() -> accountDetailsRepository.findBySub(sub))
+            .ifPresentOrElse(
+                account -> eventPublishService.publishAccountDeleteEvent(account.id()),
+                () -> log.info("No account details found for user '{}', skipping delete.", sub));
       }
       case "AdminCreateUser", "SignUp", "AdminUpdateUserAttributes", "UpdateUserAttributes" -> {
         UserAccountDetailsDto userDetails = cognitoService.getUserDetails(sub, false, false);
 
-        // Accounts displaced by an email reassignment are only returned once the upsert has been
-        // accepted (committed), soft deleted accounts are not modified so nothing is published.
+        // Soft deleted accounts are not modified, so nothing is published. Accounts which had their
+        // email reassigned are only published once the upsert has been accepted.
         accountDetailsRepository.upsertBySub(
             AccountDetailsUpsertRequest.builder()
                 .sub(sub)
@@ -644,7 +646,8 @@ public class UserAccountService {
             expiredDeletesPublished++;
           }
         } else {
-          publishAccountUpdateEvent(account);
+          eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
+              account.email(), account.traineeId(), account.forename(), account.surname());
           updatesPublished++;
         }
       }
