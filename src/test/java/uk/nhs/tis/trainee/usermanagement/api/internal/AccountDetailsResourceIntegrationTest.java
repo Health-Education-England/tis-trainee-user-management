@@ -21,9 +21,11 @@
 
 package uk.nhs.tis.trainee.usermanagement.api.internal;
 
+import static java.time.temporal.ChronoUnit.MILLIS;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -85,6 +87,9 @@ class AccountDetailsResourceIntegrationTest {
   private static final String BUFFERED_SUB = UUID.randomUUID().toString();
   private static final String BUFFERED_EMAIL = "buffered.retained@example.com";
   private static final String BUFFERED_TRAINEE_ID = "trainee-buffered";
+  private static final String DELETED_SUB = UUID.randomUUID().toString();
+  private static final String EXPIRED_SUB = UUID.randomUUID().toString();
+  private static final String DELETED_TRAINEE_ID = "trainee-deleted";
 
   @Container
   @ServiceConnection
@@ -151,7 +156,7 @@ class AccountDetailsResourceIntegrationTest {
         .andExpect(status().isNoContent());
 
     assertThat("Unexpected account details count after reconciliation.",
-        accountDetailsRepository.count(), is(2L));
+        accountDetailsRepository.count(), is(3L));
 
     Optional<AccountDetails> updatedAccount = accountDetailsRepository.findBySub(EXISTING_SUB);
     assertThat("Expected existing account to remain present.", updatedAccount.isPresent(),
@@ -169,8 +174,138 @@ class AccountDetailsResourceIntegrationTest {
     assertThat("Unexpected trainee id.", insertedAccount.get().traineeId(), is(NEW_TRAINEE_ID));
     assertThat("Unexpected lastModified.", insertedAccount.get().lastModified(), notNullValue());
 
-    assertThat("Expected orphaned account to be deleted.",
-        accountDetailsRepository.findBySub(ORPHAN_SUB).isPresent(), is(false));
+    Optional<AccountDetails> orphanAccount = accountDetailsRepository.findBySub(ORPHAN_SUB);
+    assertThat("Expected orphaned account to be retained.", orphanAccount.isPresent(), is(true));
+    assertThat("Expected orphaned account to be soft deleted.", orphanAccount.get().deleted(),
+        is(true));
+    assertThat("Unexpected orphan email.", orphanAccount.get().email(), nullValue());
+    assertThat("Unexpected orphan trainee id.", orphanAccount.get().traineeId(),
+        is(ORPHAN_TRAINEE_ID));
+    assertThat("Unexpected orphan lastModified.",
+        orphanAccount.get().lastModified().isAfter(oldLastModified), is(true));
+  }
+
+  @Test
+  void shouldRetainRecentDeletionsAndPublishDeleteWhenReconcilingAccountDetails()
+      throws Exception {
+    when(cognitoClient.listUsers(any(ListUsersRequest.class)))
+        .thenReturn(ListUsersResponse.builder().build());
+
+    Instant recentDeletion = Instant.now().minus(Duration.ofDays(30)).truncatedTo(MILLIS);
+    AccountDetails deletedAccount = insertDeletedAccount(DELETED_SUB, recentDeletion);
+
+    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
+        .andExpect(status().isNoContent());
+
+    Optional<AccountDetails> storedAccount = accountDetailsRepository.findBySub(DELETED_SUB);
+    assertThat("Expected recent deletion to be retained.", storedAccount.isPresent(), is(true));
+    assertThat("Expected recent deletion to be unchanged.", storedAccount.get(),
+        is(deletedAccount));
+    verify(eventPublishService).publishAccountDeleteEvent(deletedAccount.id());
+  }
+
+  @Test
+  void shouldPermanentlyDeleteExpiredDeletionsAndPublishDeleteWhenReconcilingAccountDetails()
+      throws Exception {
+    when(cognitoClient.listUsers(any(ListUsersRequest.class)))
+        .thenReturn(ListUsersResponse.builder().build());
+
+    Instant expiredDeletion = Instant.now().minus(Duration.ofDays(200)).truncatedTo(MILLIS);
+    AccountDetails deletedAccount = insertDeletedAccount(DELETED_SUB, expiredDeletion);
+
+    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
+        .andExpect(status().isNoContent());
+
+    assertThat("Expected expired deletion to be permanently deleted.",
+        accountDetailsRepository.findBySub(DELETED_SUB).isPresent(), is(false));
+    verify(eventPublishService).publishAccountDeleteEvent(deletedAccount.id());
+  }
+
+  @Test
+  void shouldNotRestorePersonalDetailsOfAccountDeletedDuringReconciliation() throws Exception {
+    final AccountDetails account = mongoTemplate.insert(AccountDetails.builder()
+        .sub(DELETED_SUB)
+        .email(EXISTING_EMAIL)
+        .traineeId(DELETED_TRAINEE_ID)
+        .forename("Deleted")
+        .surname("Trainee")
+        .build());
+
+    ListUsersResponse staleResponse = ListUsersResponse.builder()
+        .users(UserType.builder()
+            .attributes(
+                AttributeType.builder().name("sub").value(DELETED_SUB).build(),
+                AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
+                AttributeType.builder().name("custom:tisId").value(DELETED_TRAINEE_ID).build(),
+                AttributeType.builder().name("given_name").value("Deleted").build(),
+                AttributeType.builder().name("family_name").value("Trainee").build())
+            .build())
+        .build();
+
+    // Simulate the delete event being handled after Cognito was listed but before the upsert.
+    when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenAnswer(invocation -> {
+      accountDetailsRepository.softDeleteBySub(DELETED_SUB).orElseThrow();
+      return staleResponse;
+    });
+
+    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
+        .andExpect(status().isNoContent());
+
+    AccountDetails storedAccount = accountDetailsRepository.findBySub(DELETED_SUB).orElseThrow();
+    assertThat("Unexpected deleted flag.", storedAccount.deleted(), is(true));
+    assertThat("Unexpected trainee id.", storedAccount.traineeId(), is(DELETED_TRAINEE_ID));
+    assertThat("Unexpected email.", storedAccount.email(), nullValue());
+    assertThat("Unexpected forename.", storedAccount.forename(), nullValue());
+    assertThat("Unexpected surname.", storedAccount.surname(), nullValue());
+
+    verify(eventPublishService).publishAccountDeleteEvent(account.id());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void shouldNotRestorePersonalDetailsOfAccountDeletedDuringFailedReconciliation() {
+    mongoTemplate.insert(AccountDetails.builder()
+        .sub(DELETED_SUB)
+        .email(EXISTING_EMAIL)
+        .traineeId(DELETED_TRAINEE_ID)
+        .forename("Deleted")
+        .surname("Trainee")
+        .build());
+
+    ListUsersResponse staleResponse = ListUsersResponse.builder()
+        .users(UserType.builder()
+            .attributes(
+                AttributeType.builder().name("sub").value(DELETED_SUB).build(),
+                AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
+                AttributeType.builder().name("custom:tisId").value(DELETED_TRAINEE_ID).build(),
+                AttributeType.builder().name("given_name").value("Deleted").build(),
+                AttributeType.builder().name("family_name").value("Trainee").build())
+            .build())
+        .paginationToken("tokenforpage2")
+        .build();
+
+    // Simulate the delete event being handled after Cognito was listed but before the upsert,
+    // followed by the reconciliation failing on the next page.
+    when(cognitoClient.listUsers(any(ListUsersRequest.class)))
+        .thenAnswer(invocation -> {
+          accountDetailsRepository.softDeleteBySub(DELETED_SUB).orElseThrow();
+          return staleResponse;
+        })
+        .thenThrow(TooManyRequestsException.builder().message("Rate exceeded").build());
+
+    assertThrows(ServletException.class,
+        () -> mockMvc.perform(post("/api/internal/account-details/jobs/reconcile")));
+
+    AccountDetails storedAccount = accountDetailsRepository.findBySub(DELETED_SUB).orElseThrow();
+    assertThat("Unexpected deleted flag.", storedAccount.deleted(), is(true));
+    assertThat("Unexpected trainee id.", storedAccount.traineeId(), is(DELETED_TRAINEE_ID));
+    assertThat("Unexpected email.", storedAccount.email(), nullValue());
+    assertThat("Unexpected forename.", storedAccount.forename(), nullValue());
+    assertThat("Unexpected surname.", storedAccount.surname(), nullValue());
+
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
   }
 
   @Test
@@ -225,17 +360,23 @@ class AccountDetailsResourceIntegrationTest {
         .andExpect(status().isNoContent());
 
     List<AccountDetails> accounts = accountDetailsRepository.findAll();
-    assertThat("Unexpected account details count after reconciliation.", accounts.size(), is(3));
+    assertThat("Unexpected account details count after reconciliation.", accounts.size(), is(4));
 
     for (AccountDetails account : accounts) {
-      verify(eventPublishService).publishAccountUpdateEvent(account.id(), account.sub(),
-          account.email(), account.traineeId(), account.forename(), account.surname());
+      if (Boolean.TRUE.equals(account.deleted())) {
+        verify(eventPublishService).publishAccountDeleteEvent(account.id());
+      } else {
+        verify(eventPublishService).publishAccountUpdateEvent(account.id(), account.sub(),
+            account.email(), account.traineeId(), account.forename(), account.surname());
+      }
     }
 
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(eq(orphanAccount.id()), any(), any(), any(), any(), any());
+    verify(eventPublishService).publishAccountDeleteEvent(orphanAccount.id());
     verify(eventPublishService, times(3))
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+    verify(eventPublishService, times(1)).publishAccountDeleteEvent(any());
   }
 
   @Test
@@ -317,5 +458,45 @@ class AccountDetailsResourceIntegrationTest {
     verify(eventPublishService).publishAccountUpdateEvent(recentAccount.id(),
         recentAccount.sub(), recentAccount.email(), recentAccount.traineeId(),
         recentAccount.forename(), recentAccount.surname());
+  }
+
+  @Test
+  void shouldPublishDeleteWithoutModifyingDeletedAccountsWhenRefresh() throws Exception {
+    Instant recentDeletion = Instant.now().minus(Duration.ofDays(30)).truncatedTo(MILLIS);
+    AccountDetails recentDeleted = insertDeletedAccount(DELETED_SUB, recentDeletion);
+
+    Instant expiredDeletion = Instant.now().minus(Duration.ofDays(200)).truncatedTo(MILLIS);
+    AccountDetails expiredDeleted = insertDeletedAccount(EXPIRED_SUB, expiredDeletion);
+
+    mockMvc.perform(post("/api/internal/account-details/jobs/publish-refresh"))
+        .andExpect(status().isNoContent());
+
+    verify(eventPublishService).publishAccountDeleteEvent(recentDeleted.id());
+    verify(eventPublishService).publishAccountDeleteEvent(expiredDeleted.id());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+
+    assertThat("Expected recent deletion to be unchanged.",
+        accountDetailsRepository.findBySub(DELETED_SUB).orElseThrow(), is(recentDeleted));
+    assertThat("Expected expired deletion to be unchanged.",
+        accountDetailsRepository.findBySub(EXPIRED_SUB).orElseThrow(), is(expiredDeleted));
+  }
+
+  /**
+   * Insert a soft deleted account with the given last modified timestamp.
+   *
+   * @param sub          The sub of the deleted account.
+   * @param lastModified The last modified timestamp to set.
+   * @return The stored deleted account.
+   */
+  private AccountDetails insertDeletedAccount(String sub, Instant lastModified) {
+    mongoTemplate.insert(AccountDetails.builder()
+        .sub(sub)
+        .traineeId(DELETED_TRAINEE_ID)
+        .deleted(true)
+        .build());
+    mongoTemplate.updateFirst(Query.query(Criteria.where("sub").is(sub)),
+        new Update().set("lastModified", lastModified), AccountDetails.class);
+    return accountDetailsRepository.findBySub(sub).orElseThrow();
   }
 }

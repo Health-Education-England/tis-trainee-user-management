@@ -47,9 +47,10 @@ public class AccountDetailsResource {
   /**
    * Reconcile the account details in the database with the current state of Cognito. This will get
    * all Cognito users and update the database with their details, creating new records for any
-   * users that do not already exist in the database. Any accounts in the database that do not exist
-   * in Cognito will be deleted. Once reconciled, all accounts are published to downstream
-   * services.
+   * users that do not already exist in the database. Any active accounts in the database that do
+   * not exist in Cognito will be soft deleted. Once reconciled, all accounts are published to
+   * downstream services and soft deleted accounts last modified more than six months ago are
+   * permanently deleted.
    */
   @PostMapping("/jobs/reconcile")
   ResponseEntity<Void> reconcileAccountDetails() {
@@ -60,7 +61,8 @@ public class AccountDetailsResource {
 
   /**
    * Publish the current state of all known accounts to the SNS topic, so the downstream services
-   * can refresh their account data.
+   * can refresh their account data. Soft deleted accounts are published as deletions and are not
+   * modified, regardless of deletion age.
    *
    * @param since The earliest lastModified timestamp include in the refresh job;
    *              if null then refresh all account

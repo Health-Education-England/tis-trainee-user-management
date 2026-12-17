@@ -39,6 +39,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static software.amazon.awssdk.services.cognitoidentityprovider.model.UserStatusType.CONFIRMED;
 import static uk.nhs.tis.trainee.usermanagement.enumeration.MfaType.NO_MFA;
@@ -47,6 +49,8 @@ import static uk.nhs.tis.trainee.usermanagement.enumeration.MfaType.SOFTWARE_TOK
 import com.mongodb.bulk.BulkWriteResult;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -94,6 +98,7 @@ import uk.nhs.tis.trainee.usermanagement.model.AccountEvent;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEventType;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepository;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertRequest;
+import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertResult;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountEventRepository;
 
 class UserAccountServiceTest {
@@ -809,7 +814,7 @@ class UserAccountServiceTest {
 
   @Test
   void shouldGetUserAccountIdsWhenAccountsFound() {
-    when(accountDetailsRepository.findAllByTraineeId(TRAINEE_ID_1)).thenReturn(Set.of(
+    when(accountDetailsRepository.findAllActiveByTraineeId(TRAINEE_ID_1)).thenReturn(Set.of(
         AccountDetails.builder().sub(USER_ID_1).build(),
         AccountDetails.builder().sub(USER_ID_2).build()
     ));
@@ -821,7 +826,7 @@ class UserAccountServiceTest {
 
   @Test
   void shouldGetEmptyUserAccountIdsWhenAccountsNotFound() {
-    when(accountDetailsRepository.findAllByTraineeId(TRAINEE_ID_1)).thenReturn(Set.of());
+    when(accountDetailsRepository.findAllActiveByTraineeId(TRAINEE_ID_1)).thenReturn(Set.of());
 
     Set<String> userAccountIds = service.getUserAccountIds(TRAINEE_ID_1);
 
@@ -888,7 +893,7 @@ class UserAccountServiceTest {
 
     BulkWriteResult bulkWriteResult = mock(BulkWriteResult.class);
     when(accountDetailsRepository.bulkUpsertBySub(any())).thenReturn(bulkWriteResult);
-    when(accountDetailsRepository.deleteByLastModifiedBefore(any())).thenReturn(1L);
+    when(accountDetailsRepository.softDeleteByLastModifiedBefore(any())).thenReturn(1L);
 
     final Instant startTime = Instant.now();
 
@@ -921,13 +926,69 @@ class UserAccountServiceTest {
     assertThat("Unexpected request forename.", request2.forename(), is(FORENAMES_2));
     assertThat("Unexpected request surname.", request2.surname(), is(SURNAME_2));
 
-    ArgumentCaptor<Instant> deleteCaptor = ArgumentCaptor.captor();
-    verify(accountDetailsRepository).deleteByLastModifiedBefore(deleteCaptor.capture());
+    ArgumentCaptor<Instant> softDeleteCaptor = ArgumentCaptor.captor();
+    verify(accountDetailsRepository).softDeleteByLastModifiedBefore(softDeleteCaptor.capture());
 
-    Instant deleteTimestamp = deleteCaptor.getValue();
-    long deleteBufferSeconds = Duration.between(deleteTimestamp, startTime).toSeconds();
-    assertThat("Unexpected delete timestamp buffer.", (double) deleteBufferSeconds,
+    Instant softDeleteTimestamp = softDeleteCaptor.getValue();
+    long softDeleteBufferSeconds = Duration.between(softDeleteTimestamp, startTime).toSeconds();
+    assertThat("Unexpected soft delete timestamp buffer.", (double) softDeleteBufferSeconds,
         closeTo(300, 1L));
+  }
+
+  @Test
+  void shouldPermanentlyDeleteExpiredDeletionsWhenReconcilingAccountDetails() {
+    when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder().build());
+
+    service.reconcileAccountDetails();
+
+    ArgumentCaptor<Instant> purgeCaptor = ArgumentCaptor.captor();
+    verify(accountDetailsRepository).deleteByDeletedIsTrueAndLastModifiedBefore(
+        purgeCaptor.capture());
+
+    Instant expectedCutoff = ZonedDateTime.now(ZoneOffset.UTC).minusMonths(6).toInstant();
+    Instant purgeCutoff = purgeCaptor.getValue();
+    assertThat("Unexpected permanent delete cutoff.",
+        (double) Duration.between(purgeCutoff, expectedCutoff).toSeconds(), closeTo(0, 1L));
+  }
+
+  @Test
+  void shouldPermanentlyDeleteExpiredDeletionsAfterPublishingWhenReconcilingAccountDetails() {
+    when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder().build());
+
+    AccountDetails deletedAccount = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_1)
+        .traineeId(TRAINEE_ID_1)
+        .deleted(true)
+        .lastModified(Instant.now().minus(Duration.ofDays(365)))
+        .build();
+    when(accountDetailsRepository.findAllBy()).thenReturn(Stream.of(deletedAccount));
+
+    service.reconcileAccountDetails();
+
+    InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
+    inOrder.verify(accountDetailsRepository).softDeleteByLastModifiedBefore(any());
+    inOrder.verify(accountDetailsRepository).findAllBy();
+    inOrder.verify(eventPublishService).publishAccountDeleteEvent(deletedAccount.id());
+    inOrder.verify(accountDetailsRepository).deleteByDeletedIsTrueAndLastModifiedBefore(any());
+  }
+
+  @Test
+  void shouldNotPermanentlyDeleteWhenPublishingFailsReconcilingAccountDetails() {
+    when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder().build());
+
+    AccountDetails deletedAccount = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_1)
+        .deleted(true)
+        .build();
+    when(accountDetailsRepository.findAllBy()).thenReturn(Stream.of(deletedAccount));
+    doThrow(new RuntimeException("publish error")).when(eventPublishService)
+        .publishAccountDeleteEvent(deletedAccount.id());
+
+    assertThrows(RuntimeException.class, () -> service.reconcileAccountDetails());
+
+    verify(accountDetailsRepository, never()).deleteByDeletedIsTrueAndLastModifiedBefore(any());
   }
 
   @Test
@@ -960,7 +1021,7 @@ class UserAccountServiceTest {
     BulkWriteResult bulkWriteResult2 = mock(BulkWriteResult.class);
     when(accountDetailsRepository.bulkUpsertBySub(any())).thenReturn(bulkWriteResult1,
         bulkWriteResult2);
-    when(accountDetailsRepository.deleteByLastModifiedBefore(any())).thenReturn(1L);
+    when(accountDetailsRepository.softDeleteByLastModifiedBefore(any())).thenReturn(1L);
 
     service.reconcileAccountDetails();
 
@@ -986,7 +1047,7 @@ class UserAccountServiceTest {
     inOrder.verify(accountDetailsRepository).bulkUpsertBySub(any());
     inOrder.verify(cognitoService).listUsers(any());
     inOrder.verify(accountDetailsRepository).bulkUpsertBySub(any());
-    inOrder.verify(accountDetailsRepository).deleteByLastModifiedBefore(any());
+    inOrder.verify(accountDetailsRepository).softDeleteByLastModifiedBefore(any());
   }
 
   @ParameterizedTest
@@ -995,13 +1056,13 @@ class UserAccountServiceTest {
     when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder()
         .users(users)
         .build());
-    when(accountDetailsRepository.deleteByLastModifiedBefore(any())).thenReturn(0L);
+    when(accountDetailsRepository.softDeleteByLastModifiedBefore(any())).thenReturn(0L);
 
     service.reconcileAccountDetails();
 
     verify(cognitoService).listUsers(any());
     verify(accountDetailsRepository, never()).bulkUpsertBySub(any());
-    verify(accountDetailsRepository).deleteByLastModifiedBefore(any());
+    verify(accountDetailsRepository).softDeleteByLastModifiedBefore(any());
   }
 
   @Test
@@ -1029,7 +1090,8 @@ class UserAccountServiceTest {
 
     verify(cognitoService, times(2)).listUsers(any());
     verify(accountDetailsRepository, times(1)).bulkUpsertBySub(any());
-    verify(accountDetailsRepository, never()).deleteByLastModifiedBefore(any());
+    verify(accountDetailsRepository, never()).softDeleteByLastModifiedBefore(any());
+    verify(accountDetailsRepository, never()).deleteByDeletedIsTrueAndLastModifiedBefore(any());
   }
 
   @Test
@@ -1046,7 +1108,7 @@ class UserAccountServiceTest {
 
     BulkWriteResult bulkWriteResult = mock(BulkWriteResult.class);
     when(accountDetailsRepository.bulkUpsertBySub(any())).thenReturn(bulkWriteResult);
-    when(accountDetailsRepository.deleteByLastModifiedBefore(any())).thenReturn(0L);
+    when(accountDetailsRepository.softDeleteByLastModifiedBefore(any())).thenReturn(0L);
 
     AccountDetails account1 = AccountDetails.builder()
         .id(UUID.randomUUID())
@@ -1072,12 +1134,13 @@ class UserAccountServiceTest {
 
     InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
     inOrder.verify(accountDetailsRepository).bulkUpsertBySub(any());
-    inOrder.verify(accountDetailsRepository).deleteByLastModifiedBefore(any());
+    inOrder.verify(accountDetailsRepository).softDeleteByLastModifiedBefore(any());
     inOrder.verify(accountDetailsRepository).findAllBy();
     inOrder.verify(eventPublishService).publishAccountUpdateEvent(account1.id(), account1.sub(),
         account1.email(), account1.traineeId(), FORENAMES_1, SURNAME_1);
     inOrder.verify(eventPublishService).publishAccountUpdateEvent(account2.id(), account2.sub(),
         account2.email(), account2.traineeId(), FORENAMES_2, SURNAME_2);
+    inOrder.verify(accountDetailsRepository).deleteByDeletedIsTrueAndLastModifiedBefore(any());
   }
 
   @Test
@@ -1114,9 +1177,9 @@ class UserAccountServiceTest {
   }
 
   @Test
-  void shouldNotPublishAccountsWhenDeleteFailsReconcilingAccountDetails() {
+  void shouldNotPublishAccountsWhenSoftDeleteFailsReconcilingAccountDetails() {
     when(cognitoService.listUsers(any())).thenReturn(ListUsersResponse.builder().build());
-    when(accountDetailsRepository.deleteByLastModifiedBefore(any()))
+    when(accountDetailsRepository.softDeleteByLastModifiedBefore(any()))
         .thenThrow(new RuntimeException("delete error"));
 
     assertThrows(RuntimeException.class, () -> service.reconcileAccountDetails());
@@ -1125,60 +1188,89 @@ class UserAccountServiceTest {
     verify(accountDetailsRepository, never()).findAllByLastModifiedGreaterThanEqual(any());
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+    verify(eventPublishService, never()).publishAccountDeleteEvent(any());
+    verify(accountDetailsRepository, never()).deleteByDeletedIsTrueAndLastModifiedBefore(any());
   }
 
   @ParameterizedTest
   @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
-  void shouldDeleteAccountWhenUserNotFoundDuringDeleteEvent(String apiName) {
+  void shouldNotPublishDeleteEventWhenAccountNotFoundDuringDeleteEvent(String apiName) {
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
 
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1)).thenReturn(Optional.empty());
+    when(accountDetailsRepository.findBySub(USER_ID_1)).thenReturn(Optional.empty());
+
     service.updateAccountDetails(event);
 
-    verify(accountDetailsRepository).deleteBySub(USER_ID_1);
+    verify(accountDetailsRepository).softDeleteBySub(USER_ID_1);
     verify(eventPublishService, never()).publishAccountDeleteEvent(any());
   }
 
   @ParameterizedTest
   @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
-  void shouldPublishAccountDeleteEventWhenAccountDeleted(String apiName) {
+  void shouldSoftDeleteAndPublishDeleteEventWhenAccountDeleted(String apiName) {
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
 
     UUID accountId = UUID.randomUUID();
-    AccountDetails existingAccount = AccountDetails.builder()
+    AccountDetails deletedAccount = AccountDetails.builder()
         .id(accountId)
         .sub(USER_ID_1)
-        .email(EMAIL)
         .traineeId(TRAINEE_ID_1)
+        .deleted(true)
         .build();
-    when(accountDetailsRepository.findBySub(USER_ID_1)).thenReturn(Optional.of(existingAccount));
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1))
+        .thenReturn(Optional.of(deletedAccount));
 
     service.updateAccountDetails(event);
 
     InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
+    inOrder.verify(accountDetailsRepository).softDeleteBySub(USER_ID_1);
     inOrder.verify(eventPublishService).publishAccountDeleteEvent(accountId);
-    inOrder.verify(accountDetailsRepository).deleteBySub(USER_ID_1);
+    verify(accountDetailsRepository, never()).findBySub(any());
+    verify(accountDetailsRepository, never()).delete(any());
+    verify(accountDetailsRepository, never()).deleteById(any());
   }
 
   @ParameterizedTest
   @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
-  void shouldNotDeleteAccountWhenPublishDeleteEventFails(String apiName) {
+  void shouldRepublishDeleteEventWhenAccountAlreadyDeleted(String apiName) {
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
 
     UUID accountId = UUID.randomUUID();
-    AccountDetails existingAccount = AccountDetails.builder()
+    AccountDetails deletedAccount = AccountDetails.builder()
         .id(accountId)
         .sub(USER_ID_1)
+        .deleted(true)
         .build();
-    when(accountDetailsRepository.findBySub(USER_ID_1)).thenReturn(Optional.of(existingAccount));
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1)).thenReturn(Optional.empty());
+    when(accountDetailsRepository.findBySub(USER_ID_1)).thenReturn(Optional.of(deletedAccount));
+
+    service.updateAccountDetails(event);
+
+    verify(eventPublishService).publishAccountDeleteEvent(accountId);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminDeleteUser", "DeleteUser"})
+  void shouldThrowWhenPublishDeleteEventFails(String apiName) {
+    AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
+    CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
+
+    UUID accountId = UUID.randomUUID();
+    AccountDetails deletedAccount = AccountDetails.builder()
+        .id(accountId)
+        .sub(USER_ID_1)
+        .deleted(true)
+        .build();
+    when(accountDetailsRepository.softDeleteBySub(USER_ID_1))
+        .thenReturn(Optional.of(deletedAccount));
     doThrow(new RuntimeException("publish error")).when(eventPublishService)
         .publishAccountDeleteEvent(accountId);
 
     assertThrows(RuntimeException.class, () -> service.updateAccountDetails(event));
-
-    verify(accountDetailsRepository, never()).deleteBySub(any());
   }
 
   @ParameterizedTest
@@ -1193,8 +1285,7 @@ class UserAccountServiceTest {
 
     assertThrows(UserNotFoundException.class, () -> service.updateAccountDetails(event));
 
-    verify(accountDetailsRepository, never()).deleteBySub(any());
-    verify(accountDetailsRepository, never()).findByEmailAndSubNot(any(), any());
+    verify(accountDetailsRepository, never()).softDeleteBySub(any());
     verify(accountDetailsRepository, never()).upsertBySub(any());
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
@@ -1223,11 +1314,11 @@ class UserAccountServiceTest {
         .email(newEmail)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        Optional.of(new AccountDetailsUpsertResult(upsertedAccount, List.of())));
 
     service.updateAccountDetails(event);
 
-    verify(accountDetailsRepository).findByEmailAndSubNot(newEmail, USER_ID_1);
 
     ArgumentCaptor<AccountDetailsUpsertRequest> upsertCaptor = ArgumentCaptor.captor();
     verify(accountDetailsRepository).upsertBySub(upsertCaptor.capture());
@@ -1266,7 +1357,8 @@ class UserAccountServiceTest {
         .forename(FORENAMES_2)
         .surname(SURNAME_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        Optional.of(new AccountDetailsUpsertResult(upsertedAccount, List.of())));
 
     service.updateAccountDetails(event);
 
@@ -1275,12 +1367,14 @@ class UserAccountServiceTest {
     inOrder.verify(eventPublishService)
         .publishAccountUpdateEvent(accountId, USER_ID_1, newEmail, TRAINEE_ID_2, FORENAMES_2,
             SURNAME_2);
+    verify(eventPublishService, times(1))
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
   }
 
   @ParameterizedTest
   @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
       "UpdateUserAttributes"})
-  void shouldPublishAndUpsertWhenCreateOrUpdateEvent(String apiName) {
+  void shouldPublishDisplacedAccountsAfterUpsertAcceptedWhenCreateOrUpdateEvent(String apiName) {
     String newEmail = "email@email.com";
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
 
@@ -1291,16 +1385,13 @@ class UserAccountServiceTest {
         .build();
     when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(userDetails);
 
-    AccountDetails staledAccount = AccountDetails.builder()
+    AccountDetails displacedAccount = AccountDetails.builder()
         .id(UUID.randomUUID())
         .sub("old-sub")
-        .email(newEmail)
         .traineeId(TRAINEE_ID_1)
         .forename(FORENAMES_1)
         .surname(SURNAME_1)
         .build();
-    when(accountDetailsRepository.findByEmailAndSubNot(newEmail, USER_ID_1))
-        .thenReturn(List.of(staledAccount));
 
     UUID accountId = UUID.randomUUID();
     AccountDetails upsertedAccount = AccountDetails.builder()
@@ -1309,16 +1400,17 @@ class UserAccountServiceTest {
         .email(newEmail)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(Optional.of(
+        new AccountDetailsUpsertResult(upsertedAccount, List.of(displacedAccount))));
 
     CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
     service.updateAccountDetails(event);
 
     InOrder inOrder = inOrder(accountDetailsRepository, eventPublishService);
-    inOrder.verify(eventPublishService)
-        .publishAccountUpdateEvent(staledAccount.id(), staledAccount.sub(), null,
-            staledAccount.traineeId(), FORENAMES_1, SURNAME_1);
     inOrder.verify(accountDetailsRepository).upsertBySub(any());
+    inOrder.verify(eventPublishService)
+        .publishAccountUpdateEvent(displacedAccount.id(), displacedAccount.sub(), null,
+            displacedAccount.traineeId(), FORENAMES_1, SURNAME_1);
     inOrder.verify(eventPublishService)
         .publishAccountUpdateEvent(accountId, USER_ID_1, newEmail, TRAINEE_ID_2, null, null);
   }
@@ -1342,17 +1434,38 @@ class UserAccountServiceTest {
         .email(email)
         .traineeId(TRAINEE_ID_2)
         .build();
-    when(accountDetailsRepository.upsertBySub(any())).thenReturn(upsertedAccount);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        Optional.of(new AccountDetailsUpsertResult(upsertedAccount, List.of())));
 
     CognitoEventDto event = new CognitoEventDto("SignUp", Instant.now(), additionalEventData);
     service.updateAccountDetails(event);
 
-    verify(accountDetailsRepository, never()).findByEmailAndSubNot(any(), any());
     verify(accountDetailsRepository).upsertBySub(any(AccountDetailsUpsertRequest.class));
     verify(eventPublishService, times(1))
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
     verify(eventPublishService)
         .publishAccountUpdateEvent(accountId, USER_ID_1, email, TRAINEE_ID_2, null, null);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
+      "UpdateUserAttributes"})
+  void shouldNotPublishAccountUpdateEventWhenAccountDeletedForCreateOrUpdateEvent(String apiName) {
+    AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
+    CognitoEventDto event = new CognitoEventDto(apiName, Instant.now(), additionalEventData);
+
+    UserAccountDetailsDto userDetails = UserAccountDetailsDto.builder()
+        .id(USER_ID_1)
+        .email("deleted@example.com")
+        .traineeId(TRAINEE_ID_2)
+        .build();
+    when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(userDetails);
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(Optional.empty());
+
+    service.updateAccountDetails(event);
+
+    verify(accountDetailsRepository).upsertBySub(any());
+    verifyNoInteractions(eventPublishService);
   }
 
   @Test
@@ -1429,5 +1542,79 @@ class UserAccountServiceTest {
 
     verify(eventPublishService, never())
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+    verify(eventPublishService, never()).publishAccountDeleteEvent(any());
+  }
+
+  @Test
+  void shouldPublishDeleteEventForDeletedAccountsWhenRefresh() {
+    AccountDetails activeAccount = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_1)
+        .email(EMAIL)
+        .traineeId(TRAINEE_ID_1)
+        .forename(FORENAMES_1)
+        .surname(SURNAME_1)
+        .build();
+    AccountDetails recentDeletedAccount = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_2)
+        .traineeId(TRAINEE_ID_2)
+        .deleted(true)
+        .lastModified(Instant.now().minus(Duration.ofDays(30)))
+        .build();
+    AccountDetails expiredDeletedAccount = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_3)
+        .traineeId(TRAINEE_ID_2)
+        .deleted(true)
+        .lastModified(Instant.now().minus(Duration.ofDays(365)))
+        .build();
+    when(accountDetailsRepository.findAllBy()).thenReturn(
+        Stream.of(activeAccount, recentDeletedAccount, expiredDeletedAccount));
+
+    service.publishAccountRefresh(null);
+
+    verify(eventPublishService).publishAccountUpdateEvent(activeAccount.id(), USER_ID_1, EMAIL,
+        TRAINEE_ID_1, FORENAMES_1, SURNAME_1);
+    verify(eventPublishService, times(1))
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+    verify(eventPublishService).publishAccountDeleteEvent(recentDeletedAccount.id());
+    verify(eventPublishService).publishAccountDeleteEvent(expiredDeletedAccount.id());
+    verify(eventPublishService, times(2)).publishAccountDeleteEvent(any());
+  }
+
+  @Test
+  void shouldPublishDeleteEventForDeletedAccountsModifiedSinceStartDateWhenRefresh() {
+    Instant startDate = Instant.now().minus(Duration.ofDays(1));
+    AccountDetails deletedAccount = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_1)
+        .traineeId(TRAINEE_ID_1)
+        .deleted(true)
+        .build();
+    when(accountDetailsRepository.findAllByLastModifiedGreaterThanEqual(startDate)).thenReturn(
+        Stream.of(deletedAccount));
+
+    service.publishAccountRefresh(startDate);
+
+    verify(eventPublishService).publishAccountDeleteEvent(deletedAccount.id());
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void shouldNotModifyAccountsWhenRefresh() {
+    AccountDetails expiredDeletedAccount = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_1)
+        .deleted(true)
+        .lastModified(Instant.now().minus(Duration.ofDays(365)))
+        .build();
+    when(accountDetailsRepository.findAllBy()).thenReturn(Stream.of(expiredDeletedAccount));
+
+    service.publishAccountRefresh(null);
+
+    verify(accountDetailsRepository).findAllBy();
+    verifyNoMoreInteractions(accountDetailsRepository);
   }
 }

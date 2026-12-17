@@ -26,6 +26,9 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testcontainers.containers.localstack.LocalStackContainer.Service.SQS;
 
@@ -47,6 +50,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -96,7 +100,9 @@ class ContactDetailsListenerIntegrationTest {
 
   @BeforeAll
   static void setUpBeforeAll() throws IOException, InterruptedException {
-    localstack.execInContainer("awslocal sqs create-queue --queue-name", CONTACT_DETAILS_QUEUE);
+    ExecResult result = localstack.execInContainer("awslocal", "sqs", "create-queue",
+        "--queue-name", CONTACT_DETAILS_QUEUE);
+    assertThat("Failed to create queue: " + result.getStderr(), result.getExitCode(), is(0));
   }
 
   @Autowired
@@ -114,6 +120,56 @@ class ContactDetailsListenerIntegrationTest {
   @AfterEach
   void cleanUp() {
     mongoTemplate.findAllAndRemove(new Query(), AccountEvent.class);
+    mongoTemplate.findAllAndRemove(new Query(), AccountDetails.class);
+  }
+
+  @Test
+  void shouldIgnoreDeletedAccountsWhenContactDetailsUpdated() {
+    mongoTemplate.save(AccountDetails.builder()
+        .sub(USER_ID)
+        .traineeId(TRAINEE_ID)
+        .email(USER_EMAIL_OLD)
+        .build());
+    mongoTemplate.save(AccountDetails.builder()
+        .sub(UUID.randomUUID().toString())
+        .traineeId(TRAINEE_ID)
+        .deleted(true)
+        .build());
+
+    UserAccountDetailsDto oldDetails = UserAccountDetailsDto.builder()
+        .id(USER_ID)
+        .traineeId(TRAINEE_ID)
+        .email(USER_EMAIL_OLD)
+        .build();
+
+    when(cognitoService.getUserDetails(USER_ID)).thenReturn(oldDetails);
+    when(cognitoService.getUserDetails(USER_EMAIL_NEW)).thenThrow(UserNotFoundException.class);
+
+    String message = """
+        {
+          "record": {
+            "data": {
+              "id": "%s",
+              "email": "%s"
+            }
+          }
+        }
+        """.formatted(TRAINEE_ID, USER_EMAIL_NEW);
+
+    sqsTemplate.send(CONTACT_DETAILS_QUEUE, message);
+
+    Query query = Query.query(Criteria.where("userId").is(USER_ID));
+
+    await()
+        .pollInterval(Duration.ofSeconds(2))
+        .atMost(Duration.ofSeconds(10))
+        .ignoreExceptions()
+        .untilAsserted(() -> {
+          AccountEvent found = mongoTemplate.findOne(query, AccountEvent.class);
+          assertThat("No account event found for the active account.", found, notNullValue());
+        });
+
+    verify(cognitoService, never()).adminDeleteUser(any());
   }
 
   @Test

@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "uk.nhs.tis.trainee"
-version = "2.14.0"
+version = "2.15.0"
 
 configurations {
   compileOnly {
@@ -53,10 +53,6 @@ dependencies {
   implementation("io.awspring.cloud:spring-cloud-aws-starter-sns")
   implementation("io.awspring.cloud:spring-cloud-aws-starter-sqs")
   implementation("software.amazon.awssdk:cognitoidentityprovider")
-
-  //Amazon Cloudwatch
-  implementation("io.micrometer:micrometer-core")
-  implementation("io.micrometer:micrometer-registry-cloudwatch2")
 
   //Amazon Cloudwatch
   implementation("io.micrometer:micrometer-core")

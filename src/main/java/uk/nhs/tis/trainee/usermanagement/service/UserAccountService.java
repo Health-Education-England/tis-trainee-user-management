@@ -26,6 +26,9 @@ import static uk.nhs.tis.trainee.usermanagement.enumeration.MfaType.NO_MFA;
 import com.mongodb.bulk.BulkWriteResult;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.Period;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -82,6 +85,9 @@ public class UserAccountService {
   private static final String ATTRIBUTE_MFA_TYPE = "custom:mfaType";
   private static final String ATTRIBUTE_SUB = "sub";
   private static final String ATTRIBUTE_TIS_ID = "custom:tisId";
+
+  private static final Duration RECONCILE_BUFFER = Duration.ofMinutes(5);
+  private static final Period DELETED_RETENTION = Period.ofMonths(6);
 
   private final MetricsService metricsService;
 
@@ -461,13 +467,14 @@ public class UserAccountService {
   }
 
   /**
-   * Get all user account IDs associated with the given person ID.
+   * Get all active user account IDs associated with the given person ID, deleted accounts are
+   * excluded.
    *
    * @param personId The person ID to get the user IDs for.
    * @return The found user IDs, or empty if not found.
    */
   public Set<String> getUserAccountIds(String personId) {
-    return accountDetailsRepository.findAllByTraineeId(personId).stream()
+    return accountDetailsRepository.findAllActiveByTraineeId(personId).stream()
         .map(AccountDetails::sub)
         .collect(Collectors.toSet());
   }
@@ -487,11 +494,13 @@ public class UserAccountService {
   /**
    * Reconcile the account details in the database with the current state of Cognito. This will get
    * all Cognito users and update the database with their details, creating new records for any
-   * users that do not already exist in the database. Any accounts in the database that do not exist
-   * in Cognito will be deleted.
+   * users that do not already exist in the database. Any active accounts in the database that do
+   * not exist in Cognito will be soft deleted, soft deleted accounts are never modified.
    *
    * <p>Once reconciliation completes successfully, all accounts are published to downstream
-   * services. If reconciliation fails then publishing is skipped.
+   * services, including deletions. Soft deleted accounts which were last modified more than six
+   * months ago are then permanently deleted. If reconciliation fails then publishing and permanent
+   * deletion are skipped.
    */
   public void reconcileAccountDetails() {
     log.info("Reconciling account details with Cognito.");
@@ -533,15 +542,20 @@ public class UserAccountService {
     } while (paginationToken != null);
 
     // Any accounts which were not updated do not exist, small buffer used for any timing issues.
-    long deleted = accountDetailsRepository.deleteByLastModifiedBefore(
-        startTime.minus(Duration.ofMinutes(5)));
+    long softDeleted = accountDetailsRepository.softDeleteByLastModifiedBefore(
+        startTime.minus(RECONCILE_BUFFER));
 
     log.info(
         "Reconciliation of account details completed,"
-            + "total time taken: {}s, modified: {}, inserted: {}, deleted: {}",
-        Duration.between(startTime, Instant.now()).toSeconds(), modified, inserted, deleted);
+            + "total time taken: {}s, modified: {}, inserted: {}, soft deleted: {}",
+        Duration.between(startTime, Instant.now()).toSeconds(), modified, inserted, softDeleted);
 
     publishAccountRefresh(null);
+
+    long purged = accountDetailsRepository.deleteByDeletedIsTrueAndLastModifiedBefore(
+        getDeletedRetentionCutoff());
+    log.info("Permanently deleted {} accounts deleted more than {} months ago.", purged,
+        DELETED_RETENTION.toTotalMonths());
   }
 
   /**
@@ -556,47 +570,53 @@ public class UserAccountService {
 
     switch (eventName) {
       case "AdminDeleteUser", "DeleteUser" -> {
-        log.info("Deleting account details for user '{}'.", sub);
-        accountDetailsRepository.findBySub(sub).ifPresent(account -> {
-          eventPublishService.publishAccountDeleteEvent(account.id());
-        });
-        accountDetailsRepository.deleteBySub(sub);
+        log.info("Soft deleting account details for user '{}'.", sub);
+        // Fall back to an existing soft deleted account so redelivered events are re-published.
+        accountDetailsRepository.softDeleteBySub(sub)
+            .or(() -> accountDetailsRepository.findBySub(sub))
+            .ifPresentOrElse(
+                account -> eventPublishService.publishAccountDeleteEvent(account.id()),
+                () -> log.info("No account details found for user '{}', skipping delete.", sub));
       }
       case "AdminCreateUser", "SignUp", "AdminUpdateUserAttributes", "UpdateUserAttributes" -> {
         UserAccountDetailsDto userDetails = cognitoService.getUserDetails(sub, false, false);
-        String email = userDetails.getEmail();
-        String traineeId = userDetails.getTraineeId();
 
-        // handle affected account from email update
-        // unset email of stale account if email is the same (email should be unique)
-        if (email != null && !email.isEmpty()) {
-          for (AccountDetails staledAccount : accountDetailsRepository.findByEmailAndSubNot(
-              email, sub)) {
-            eventPublishService.publishAccountUpdateEvent(staledAccount.id(), staledAccount.sub(),
-                null, staledAccount.traineeId(), staledAccount.forename(),
-                staledAccount.surname());
-          }
-        }
-
-        AccountDetails account = accountDetailsRepository.upsertBySub(
+        // Soft deleted accounts are not modified, so nothing is published. Accounts which had their
+        // email reassigned are only published once the upsert has been accepted.
+        accountDetailsRepository.upsertBySub(
             AccountDetailsUpsertRequest.builder()
                 .sub(sub)
-                .email(email)
-                .traineeId(traineeId)
+                .email(userDetails.getEmail())
+                .traineeId(userDetails.getTraineeId())
                 .forename(userDetails.getForenames())
                 .surname(userDetails.getSurname())
-                .build());
-
-        eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
-            account.email(), account.traineeId(), account.forename(), account.surname());
+                .build())
+            .ifPresentOrElse(
+                result -> {
+                  result.displacedAccounts().forEach(this::publishAccountUpdateEvent);
+                  publishAccountUpdateEvent(result.account());
+                },
+                () -> log.info("Account details for user '{}' are deleted, skipping update.",
+                    sub));
       }
       default -> log.warn("Received unexpected Cognito event '{}', ignoring.", eventName);
     }
   }
 
   /**
+   * Publish an account update event for the given account details.
+   *
+   * @param account The account details to publish.
+   */
+  private void publishAccountUpdateEvent(AccountDetails account) {
+    eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(), account.email(),
+        account.traineeId(), account.forename(), account.surname());
+  }
+
+  /**
    * Publish the current state of all known accounts to the SNS topic, so the downstream services
-   * can refresh their account data.
+   * can refresh their account data. Active accounts are published as updates and soft deleted
+   * accounts are published as deletions, no account details are modified or deleted.
    *
    * @param since The earliest lastModified timestamp include in the refresh job;
    *                  if null then refresh all account
@@ -604,7 +624,11 @@ public class UserAccountService {
   public void publishAccountRefresh(Instant since) {
     log.info("Publish account refresh with startDate '{}'.", since);
 
-    long published = 0;
+    Instant retentionCutoff = getDeletedRetentionCutoff();
+    long updatesPublished = 0;
+    long deletesPublished = 0;
+    long expiredDeletesPublished = 0;
+
     try (Stream<AccountDetails> accounts = since == null
         ? accountDetailsRepository.findAllBy()
         : accountDetailsRepository.findAllByLastModifiedGreaterThanEqual(since)) {
@@ -612,12 +636,35 @@ public class UserAccountService {
       Iterator<AccountDetails> it = accounts.iterator();
       while (it.hasNext()) {
         AccountDetails account = it.next();
-        eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
-            account.email(), account.traineeId(), account.forename(), account.surname());
-        published++;
+
+        if (Boolean.TRUE.equals(account.deleted())) {
+          eventPublishService.publishAccountDeleteEvent(account.id());
+          deletesPublished++;
+
+          Instant lastModified = account.lastModified();
+          if (lastModified != null && lastModified.isBefore(retentionCutoff)) {
+            expiredDeletesPublished++;
+          }
+        } else {
+          eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
+              account.email(), account.traineeId(), account.forename(), account.surname());
+          updatesPublished++;
+        }
       }
     }
 
-    log.info("Publish account refresh completed. {} accounts published.", published);
+    log.info("Publish account refresh completed. {} account updates and {} account deletions "
+            + "published, {} of the deletions were more than {} months ago.", updatesPublished,
+        deletesPublished, expiredDeletesPublished, DELETED_RETENTION.toTotalMonths());
+  }
+
+  /**
+   * Get the cutoff timestamp for retaining soft deleted accounts, soft deleted accounts last
+   * modified before this timestamp are eligible for permanent deletion.
+   *
+   * @return The retention cutoff timestamp.
+   */
+  private Instant getDeletedRetentionCutoff() {
+    return ZonedDateTime.now(ZoneOffset.UTC).minus(DELETED_RETENTION).toInstant();
   }
 }
