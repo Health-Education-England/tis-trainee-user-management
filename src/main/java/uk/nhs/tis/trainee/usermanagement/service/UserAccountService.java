@@ -657,8 +657,7 @@ public class UserAccountService {
       Iterator<AccountDetails> it = accounts.iterator();
       while (it.hasNext()) {
         AccountDetails account = it.next();
-        eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
-            account.email(), account.traineeId(), account.forename(), account.surname());
+        publishAccountUpdateEvent(account);
         published++;
       }
     }
