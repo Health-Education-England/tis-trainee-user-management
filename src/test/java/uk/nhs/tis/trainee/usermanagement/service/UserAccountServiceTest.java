@@ -1321,6 +1321,54 @@ class UserAccountServiceTest {
         .publishAccountUpdateEvent(accountId, USER_ID_1, newEmail, TRAINEE_ID_2, null, null);
   }
 
+  @Test
+  void shouldAttemptAllDisplacedAccountsAndRethrowWhenDisplacedPublishFails() {
+    String newEmail = "email@email.com";
+    AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
+
+    UserAccountDetailsDto userDetails = UserAccountDetailsDto.builder()
+        .id(USER_ID_1)
+        .email(newEmail)
+        .traineeId(TRAINEE_ID_2)
+        .build();
+    when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(userDetails);
+
+    AccountDetails displacedAccount1 = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_2)
+        .build();
+    AccountDetails displacedAccount2 = AccountDetails.builder()
+        .id(UUID.randomUUID())
+        .sub(USER_ID_3)
+        .build();
+
+    UUID accountId = UUID.randomUUID();
+    AccountDetails upsertedAccount = AccountDetails.builder()
+        .id(accountId)
+        .sub(USER_ID_1)
+        .email(newEmail)
+        .traineeId(TRAINEE_ID_2)
+        .build();
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(
+        new AccountDetailsUpsertResult(upsertedAccount,
+            List.of(displacedAccount1, displacedAccount2)));
+
+    RuntimeException publishFailure = new RuntimeException("publish failed");
+    doThrow(publishFailure).when(eventPublishService)
+        .publishAccountUpdateEvent(eq(displacedAccount1.id()), any(), any(), any(), any(), any());
+
+    CognitoEventDto event = new CognitoEventDto("AdminUpdateUserAttributes", Instant.now(),
+        additionalEventData);
+    RuntimeException thrown = assertThrows(RuntimeException.class,
+        () -> service.updateAccountDetails(event));
+
+    assertThat("Unexpected exception.", thrown, sameInstance(publishFailure));
+    verify(eventPublishService)
+        .publishAccountUpdateEvent(displacedAccount2.id(), USER_ID_3, null, null, null, null);
+    verify(eventPublishService, never())
+        .publishAccountUpdateEvent(eq(accountId), any(), any(), any(), any(), any());
+  }
+
   @ParameterizedTest
   @NullAndEmptySource
   void shouldUpsertAndStillPublishTargetAccountWhenEmailIsNullOrEmpty(String email) {

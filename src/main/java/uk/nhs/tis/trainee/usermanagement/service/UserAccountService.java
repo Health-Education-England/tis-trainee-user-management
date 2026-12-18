@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
@@ -577,16 +578,54 @@ public class UserAccountService {
                 .surname(userDetails.getSurname())
                 .build());
 
-        List<AccountDetails> displacedAccounts = result.displacedAccounts();
-        if (!displacedAccounts.isEmpty()) {
-          // Logged before publishing so the affected accounts can be refreshed if publishing fails.
-          log.info("Email for user '{}' was reassigned from accounts {}, publishing updates.",
-              sub, displacedAccounts.stream().map(AccountDetails::id).toList());
-        }
-        displacedAccounts.forEach(this::publishAccountUpdateEvent);
+        publishDisplacedAccounts(sub, result.displacedAccounts());
         publishAccountUpdateEvent(result.account());
       }
       default -> log.warn("Received unexpected Cognito event '{}', ignoring.", eventName);
+    }
+  }
+
+  /**
+   * Publish account update events for accounts which had their email reassigned to another user.
+   *
+   * <p>The email has already been removed from the displaced accounts, so a redelivered event will
+   * not find them again. Every displaced account is attempted and any that fail are logged, so
+   * they can be corrected with an account refresh, before the first failure is rethrown.
+   *
+   * @param sub               The sub of the user the email was reassigned to.
+   * @param displacedAccounts The accounts which had their email removed.
+   */
+  private void publishDisplacedAccounts(String sub, List<AccountDetails> displacedAccounts) {
+    if (displacedAccounts.isEmpty()) {
+      return;
+    }
+
+    log.info("Email for user '{}' was reassigned from accounts {}, publishing updates.",
+        sub, displacedAccounts.stream().map(AccountDetails::id).toList());
+
+    List<UUID> failedIds = new ArrayList<>();
+    RuntimeException failure = null;
+
+    for (AccountDetails displaced : displacedAccounts) {
+      try {
+        publishAccountUpdateEvent(displaced);
+      } catch (RuntimeException e) {
+        failedIds.add(displaced.id());
+
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+
+    if (failure != null) {
+      log.error("Failed to publish email removal for displaced accounts {} after reassigning the "
+              + "email to user '{}'. Event redelivery will not retry these accounts, publish an "
+              + "account refresh to correct downstream services.",
+          failedIds, sub, failure);
+      throw failure;
     }
   }
 
