@@ -577,7 +577,13 @@ public class UserAccountService {
                 .surname(userDetails.getSurname())
                 .build());
 
-        result.displacedAccounts().forEach(this::publishAccountUpdateEvent);
+        List<AccountDetails> displacedAccounts = result.displacedAccounts();
+        if (!displacedAccounts.isEmpty()) {
+          // Logged before publishing so the affected accounts can be refreshed if publishing fails.
+          log.info("Email for user '{}' was reassigned from accounts {}, publishing updates.",
+              sub, displacedAccounts.stream().map(AccountDetails::id).toList());
+        }
+        displacedAccounts.forEach(this::publishAccountUpdateEvent);
         publishAccountUpdateEvent(result.account());
       }
       default -> log.warn("Received unexpected Cognito event '{}', ignoring.", eventName);
