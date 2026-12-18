@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
@@ -63,6 +64,7 @@ import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEventType;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepository;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertRequest;
+import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertResult;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountEventRepository;
 
 /**
@@ -564,34 +566,77 @@ public class UserAccountService {
       }
       case "AdminCreateUser", "SignUp", "AdminUpdateUserAttributes", "UpdateUserAttributes" -> {
         UserAccountDetailsDto userDetails = cognitoService.getUserDetails(sub, false, false);
-        String email = userDetails.getEmail();
-        String traineeId = userDetails.getTraineeId();
 
-        // handle affected account from email update
-        // unset email of stale account if email is the same (email should be unique)
-        if (email != null && !email.isEmpty()) {
-          for (AccountDetails staledAccount : accountDetailsRepository.findByEmailAndSubNot(
-              email, sub)) {
-            eventPublishService.publishAccountUpdateEvent(staledAccount.id(), staledAccount.sub(),
-                null, staledAccount.traineeId(), staledAccount.forename(),
-                staledAccount.surname());
-          }
-        }
-
-        AccountDetails account = accountDetailsRepository.upsertBySub(
+        // Accounts which had their email reassigned are only published once the upsert has been
+        // applied, so the published state matches the stored state.
+        AccountDetailsUpsertResult result = accountDetailsRepository.upsertBySub(
             AccountDetailsUpsertRequest.builder()
                 .sub(sub)
-                .email(email)
-                .traineeId(traineeId)
+                .email(userDetails.getEmail())
+                .traineeId(userDetails.getTraineeId())
                 .forename(userDetails.getForenames())
                 .surname(userDetails.getSurname())
                 .build());
 
-        eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
-            account.email(), account.traineeId(), account.forename(), account.surname());
+        publishDisplacedAccounts(sub, result.displacedAccounts());
+        publishAccountUpdateEvent(result.account());
       }
       default -> log.warn("Received unexpected Cognito event '{}', ignoring.", eventName);
     }
+  }
+
+  /**
+   * Publish account update events for accounts which had their email reassigned to another user.
+   *
+   * <p>The email has already been removed from the displaced accounts, so a redelivered event will
+   * not find them again. Every displaced account is attempted and any that fail are logged, so
+   * they can be corrected with an account refresh, before the first failure is rethrown.
+   *
+   * @param sub               The sub of the user the email was reassigned to.
+   * @param displacedAccounts The accounts which had their email removed.
+   */
+  private void publishDisplacedAccounts(String sub, List<AccountDetails> displacedAccounts) {
+    if (displacedAccounts.isEmpty()) {
+      return;
+    }
+
+    log.info("Email for user '{}' was reassigned from accounts {}, publishing updates.",
+        sub, displacedAccounts.stream().map(AccountDetails::id).toList());
+
+    List<UUID> failedIds = new ArrayList<>();
+    RuntimeException failure = null;
+
+    for (AccountDetails displaced : displacedAccounts) {
+      try {
+        publishAccountUpdateEvent(displaced);
+      } catch (RuntimeException e) {
+        failedIds.add(displaced.id());
+
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+
+    if (failure != null) {
+      log.error("Failed to publish email removal for displaced accounts {} after reassigning the "
+              + "email to user '{}'. Event redelivery will not retry these accounts, publish an "
+              + "account refresh to correct downstream services.",
+          failedIds, sub, failure);
+      throw failure;
+    }
+  }
+
+  /**
+   * Publish an account update event for the given account details.
+   *
+   * @param account The account details to publish.
+   */
+  private void publishAccountUpdateEvent(AccountDetails account) {
+    eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(), account.email(),
+        account.traineeId(), account.forename(), account.surname());
   }
 
   /**
@@ -612,8 +657,7 @@ public class UserAccountService {
       Iterator<AccountDetails> it = accounts.iterator();
       while (it.hasNext()) {
         AccountDetails account = it.next();
-        eventPublishService.publishAccountUpdateEvent(account.id(), account.sub(),
-            account.email(), account.traineeId(), account.forename(), account.surname());
+        publishAccountUpdateEvent(account);
         published++;
       }
     }
