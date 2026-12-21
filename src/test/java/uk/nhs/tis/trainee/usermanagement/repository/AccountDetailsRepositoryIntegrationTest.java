@@ -32,6 +32,7 @@ import static org.springframework.data.domain.Sort.Direction.ASC;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.FindIterable;
 import java.time.Duration;
 import java.time.Instant;
@@ -65,6 +66,7 @@ import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
 import uk.nhs.tis.trainee.usermanagement.config.MongoConfiguration;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertRequest;
+import uk.nhs.tis.trainee.usermanagement.repository.AccountDetailsRepositoryCustom.AccountDetailsUpsertResult;
 
 @DataMongoTest
 @Import(MongoConfiguration.class)
@@ -290,7 +292,10 @@ class AccountDetailsRepositoryIntegrationTest {
           .sub(SUB)
           .build());
       final UUID id = inserted.id();
-      final Instant lastModified = inserted.lastModified();
+      final Instant lastModified = Instant.now().minus(Duration.ofMinutes(1))
+          .truncatedTo(ChronoUnit.MILLIS);
+      template.updateFirst(Query.query(Criteria.where("sub").is(SUB)),
+          Update.update("lastModified", lastModified), AccountDetails.class);
 
       AccountDetailsUpsertRequest request = AccountDetailsUpsertRequest.builder()
           .sub(SUB)
@@ -357,6 +362,81 @@ class AccountDetailsRepositoryIntegrationTest {
 
       assertThat("Unexpected account count.", found, hasSize(1));
       assertThat("Unexpected account id.", found.get(0).id(), is(recentAccount.id()));
+    }
+
+    @Test
+    void shouldReassignEmailToExistingAccountOnUpsert() {
+      template.insert(AccountDetails.builder().sub(SUB).email("old@example.com").build());
+      final AccountDetails owner = insertOtherAccountWithEmail();
+
+      AccountDetailsUpsertResult result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).traineeId(TRAINEE_ID)
+              .build());
+
+      assertThat("Unexpected upserted email.", result.account().email(), is(EMAIL));
+      AccountDetails storedOwner = repository.findById(owner.id()).orElseThrow();
+      assertThat("Unexpected previous owner email.", storedOwner.email(), nullValue());
+
+      List<AccountDetails> displaced = result.displacedAccounts();
+      assertThat("Unexpected displaced account count.", displaced, hasSize(1));
+      assertThat("Unexpected displaced account.", displaced.get(0).id(), is(owner.id()));
+      assertThat("Unexpected displaced email.", displaced.get(0).email(), nullValue());
+    }
+
+    @Test
+    void shouldNotReturnDisplacedAccountsWhenEmailNotReassignedOnUpsert() {
+      template.insert(AccountDetails.builder().sub(SUB).email(EMAIL).build());
+
+      AccountDetailsUpsertResult result = repository.upsertBySub(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).traineeId(TRAINEE_ID)
+              .build());
+
+      assertThat("Unexpected upserted email.", result.account().email(), is(EMAIL));
+      assertThat("Unexpected displaced accounts.", result.displacedAccounts(), hasSize(0));
+    }
+
+    @Test
+    void shouldReassignEmailToExistingAccountOnBulkUpsert() {
+      template.insert(AccountDetails.builder().sub(SUB).email("old@example.com").build());
+      final AccountDetails owner = insertOtherAccountWithEmail();
+
+      BulkWriteResult result = repository.bulkUpsertBySub(List.of(
+          AccountDetailsUpsertRequest.builder().sub(SUB).email(EMAIL).traineeId(TRAINEE_ID)
+              .build()));
+
+      assertThat("Unexpected modified count.", result.getModifiedCount(), is(1));
+      assertThat("Unexpected stored email.", repository.findBySub(SUB).orElseThrow().email(),
+          is(EMAIL));
+      assertThat("Unexpected previous owner email.",
+          repository.findById(owner.id()).orElseThrow().email(), nullValue());
+    }
+
+    @Test
+    void shouldSwapEmailsWithinBatchOnBulkUpsert() {
+      template.insert(AccountDetails.builder().sub("sub-a").email("a@example.com").build());
+      template.insert(AccountDetails.builder().sub("sub-b").email("b@example.com").build());
+
+      BulkWriteResult result = repository.bulkUpsertBySub(List.of(
+          AccountDetailsUpsertRequest.builder().sub("sub-a").email("b@example.com").build(),
+          AccountDetailsUpsertRequest.builder().sub("sub-b").email("a@example.com").build()));
+
+      assertThat("Unexpected modified count.", result.getModifiedCount(), is(2));
+      assertThat("Unexpected email for account A.",
+          repository.findBySub("sub-a").orElseThrow().email(), is("b@example.com"));
+      assertThat("Unexpected email for account B.",
+          repository.findBySub("sub-b").orElseThrow().email(), is("a@example.com"));
+    }
+
+    /**
+     * Insert an account, with a different sub, holding the test email.
+     *
+     * @return The stored account.
+     */
+    private AccountDetails insertOtherAccountWithEmail() {
+      template.insert(AccountDetails.builder()
+          .sub("active-sub").email(EMAIL).traineeId("active-trainee").forename("A").surname("B")
+          .build());
+      return repository.findBySub("active-sub").orElseThrow();
     }
   }
 }

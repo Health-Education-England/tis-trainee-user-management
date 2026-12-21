@@ -24,9 +24,7 @@ package uk.nhs.tis.trainee.usermanagement.repository;
 import com.mongodb.bulk.BulkWriteResult;
 import java.time.Instant;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
 import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoOperations;
@@ -61,42 +59,19 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
   }
 
   @Override
-  public AccountDetails upsertBySub(AccountDetailsUpsertRequest upsertRequest) {
-    String email = upsertRequest.email();
-
-    if (email != null && !email.isEmpty()) {
-      // Unset any stale email assignment that would break the unique constraint.
-      mongoOperations.updateMulti(Query.query(Criteria
-              .where(EMAIL_FIELD).is(email)
-              .and(SUB_FIELD).ne(upsertRequest.sub())),
-          new Update().unset(EMAIL_FIELD).set(LAST_MODIFIED_FIELD, Instant.now()),
-          AccountDetails.class);
-    }
+  public AccountDetailsUpsertResult upsertBySub(AccountDetailsUpsertRequest upsertRequest) {
+    List<AccountDetails> displacedAccounts = unsetStaleEmail(upsertRequest.sub(),
+        upsertRequest.email());
 
     Query query = Query.query(Criteria.where(SUB_FIELD).is(upsertRequest.sub()));
-    return mongoOperations.findAndModify(query, buildUpsertUpdate(upsertRequest),
+    AccountDetails account = mongoOperations.findAndModify(query, buildUpsertUpdate(upsertRequest),
         FindAndModifyOptions.options().upsert(true).returnNew(true), AccountDetails.class);
+    return new AccountDetailsUpsertResult(account, displacedAccounts);
   }
 
   @Override
   public BulkWriteResult bulkUpsertBySub(List<AccountDetailsUpsertRequest> upsertRequests) {
-    // Unset any stale email assignments that would break the unique constraints.
-    Set<String> requestEmails = upsertRequests.stream()
-        .map(AccountDetailsUpsertRequest::email)
-        .filter(email -> email != null && !email.isEmpty())
-        .collect(Collectors.toSet());
-
-    if (!requestEmails.isEmpty()) {
-      Set<String> requestSubs = upsertRequests.stream()
-          .map(AccountDetailsUpsertRequest::sub)
-          .collect(Collectors.toSet());
-
-      mongoOperations.updateMulti(Query.query(Criteria
-              .where(EMAIL_FIELD).in(requestEmails)
-              .and(SUB_FIELD).nin(requestSubs)
-          ),
-          new Update().unset(EMAIL_FIELD), AccountDetails.class);
-    }
+    unsetStaleEmails(upsertRequests);
 
     // Perform bulk upsert operations for each request.
     BulkOperations bulkOps = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
@@ -107,6 +82,51 @@ public class AccountDetailsRepositoryImpl implements AccountDetailsRepositoryCus
       bulkOps.upsert(query, buildUpsertUpdate(request));
     });
     return bulkOps.execute();
+  }
+
+  /**
+   * Unset the email of any other account linked to the given email, as it would break the unique
+   * constraint when reassigned to the account with the given sub.
+   *
+   * @param sub   The sub of the account the email is being reassigned to.
+   * @param email The email being reassigned.
+   * @return The accounts which had their email unset.
+   */
+  private List<AccountDetails> unsetStaleEmail(String sub, String email) {
+    if (email == null || email.isEmpty()) {
+      return List.of();
+    }
+
+    Query query = Query.query(Criteria.where(EMAIL_FIELD).is(email).and(SUB_FIELD).ne(sub));
+    List<AccountDetails> displacedAccounts = mongoOperations.find(query, AccountDetails.class);
+    mongoOperations.updateMulti(query,
+        new Update().unset(EMAIL_FIELD).set(LAST_MODIFIED_FIELD, Instant.now()),
+        AccountDetails.class);
+    return displacedAccounts.stream()
+        .map(displaced -> displaced.withEmail(null))
+        .toList();
+  }
+
+  /**
+   * Unset the email of any other accounts linked to one of the request emails, as they would break
+   * the unique constraint when reassigned to the requested accounts. This includes requested
+   * accounts whose current email is reassigned to another requested account, e.g. a swap. The last
+   * modified timestamp is not updated, so accounts which no longer exist in Cognito are still
+   * deleted by reconciliation.
+   *
+   * @param requests The requests reassigning emails.
+   */
+  private void unsetStaleEmails(List<AccountDetailsUpsertRequest> requests) {
+    List<Criteria> staleEmailCriteria = requests.stream()
+        .filter(request -> request.email() != null && !request.email().isEmpty())
+        .map(request -> Criteria.where(EMAIL_FIELD).is(request.email())
+            .and(SUB_FIELD).ne(request.sub()))
+        .toList();
+
+    if (!staleEmailCriteria.isEmpty()) {
+      mongoOperations.updateMulti(Query.query(new Criteria().orOperator(staleEmailCriteria)),
+          new Update().unset(EMAIL_FIELD), AccountDetails.class);
+    }
   }
 
   /**
