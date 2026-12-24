@@ -1,6 +1,12 @@
 # Duplicate Cognito Email Addresses
 
-Status: **WI-4, WI-5 and the DTO part of WI-1 implemented**, the rest is proposed. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
+Status: **WI-1 to WI-5, WI-7 and the service part of WI-6 implemented**, the rest is proposed. This
+is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
+
+Implementation note for WI-1 to WI-3: ownership is decided in `UserAccountService` from Cognito
+data, not in the repository from MongoDB rows, which don't record who is verified or linked and may
+be stale. Non-owners are upserted with no email, so the repository and `AccountDetailsUpsertRequest`
+are unchanged.
 
 Related: [abandoned-accounts.md](abandoned-accounts.md), which covers deleting the unused accounts
 that cause most duplicates.

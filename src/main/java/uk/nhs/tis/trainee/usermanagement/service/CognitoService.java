@@ -209,11 +209,7 @@ public class CognitoService {
     }
 
     return users.stream()
-        .max(Comparator
-            .comparing((UserType user) -> mapper.isEmailVerified(user.attributes()))
-            .thenComparing(user -> mapper.getTraineeId(user.attributes()) != null)
-            .thenComparing(UserType::userLastModifiedDate,
-                Comparator.nullsFirst(Comparator.naturalOrder())))
+        .max(Comparator.comparing(EmailHolder::from, EmailHolder.OWNERSHIP))
         .orElseThrow();
   }
 

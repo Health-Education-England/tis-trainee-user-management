@@ -28,11 +28,14 @@ import com.mongodb.bulk.BulkWriteResult;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -568,7 +571,8 @@ public class UserAccountService {
    * Reconcile the account details in the database with the current state of Cognito. This will get
    * all Cognito users and update the database with their details, creating new records for any
    * users that do not already exist in the database. Any accounts in the database that do not exist
-   * in Cognito will be deleted.
+   * in Cognito will be deleted. Where multiple users hold the same email, only the owner's account
+   * will have the email.
    *
    * <p>Once reconciliation completes successfully, all accounts are published to downstream
    * services. If reconciliation fails then publishing is skipped.
@@ -581,6 +585,10 @@ public class UserAccountService {
 
     int modified = 0;
     int inserted = 0;
+
+    // Tracked across all pages, as the holders of an email may not be on the same page.
+    Map<String, EmailHolder> emailOwners = new HashMap<>();
+    Map<String, Set<String>> duplicateHolders = new HashMap<>();
 
     do {
       ListUsersRequest request = ListUsersRequest.builder()
@@ -606,6 +614,19 @@ public class UserAccountService {
               .surname(attributes.get(ATTRIBUTE_FAMILY_NAME))
               .build())
           .toList();
+
+      for (int i = 0; i < users.size(); i++) {
+        trackEmailHolder(upsertRequests.get(i).email(), EmailHolder.from(users.get(i)),
+            emailOwners, duplicateHolders);
+      }
+
+      // An owner found on a later page will displace the email from the previous owner's account.
+      upsertRequests = upsertRequests.stream()
+          .map(upsert -> isEmpty(upsert.email())
+              || emailOwners.get(upsert.email()).sub().equals(upsert.sub())
+              ? upsert : withoutEmail(upsert))
+          .toList();
+
       BulkWriteResult upsertResult = accountDetailsRepository.bulkUpsertBySub(upsertRequests);
       modified += upsertResult.getModifiedCount();
       inserted += upsertResult.getUpserts().size();
@@ -621,7 +642,86 @@ public class UserAccountService {
             + "total time taken: {}s, modified: {}, inserted: {}, deleted: {}",
         Duration.between(startTime, Instant.now()).toSeconds(), modified, inserted, deleted);
 
+    metricsService.setDuplicateEmails(duplicateHolders.size());
+    log.info("{} emails are held by multiple users: {}", duplicateHolders.size(),
+        duplicateHolders.values());
+
     publishAccountRefresh(null);
+  }
+
+  /**
+   * Track a holder of an email, updating the owner if the holder takes precedence.
+   *
+   * @param email            The email, ignored if null or empty.
+   * @param holder           The user holding the email.
+   * @param emailOwners      The current owner of each email.
+   * @param duplicateHolders The subs of all holders, for each email with multiple holders.
+   */
+  private void trackEmailHolder(String email, EmailHolder holder,
+      Map<String, EmailHolder> emailOwners, Map<String, Set<String>> duplicateHolders) {
+    if (isEmpty(email)) {
+      return;
+    }
+
+    EmailHolder previous = emailOwners.get(email);
+
+    if (previous != null && !previous.sub().equals(holder.sub())) {
+      Set<String> subs = duplicateHolders.computeIfAbsent(email, key -> new TreeSet<>());
+      subs.add(previous.sub());
+      subs.add(holder.sub());
+    }
+
+    if (previous == null || EmailHolder.OWNERSHIP.compare(holder, previous) > 0) {
+      emailOwners.put(email, holder);
+    }
+  }
+
+  /**
+   * Copy an upsert request without the email.
+   *
+   * @param request The request to copy.
+   * @return The request without an email.
+   */
+  private AccountDetailsUpsertRequest withoutEmail(AccountDetailsUpsertRequest request) {
+    return new AccountDetailsUpsertRequest(request.sub(), null, request.traineeId(),
+        request.forename(), request.surname());
+  }
+
+  /**
+   * Check whether an email is null or empty.
+   *
+   * @param email The email to check.
+   * @return Whether the email is null or empty.
+   */
+  private boolean isEmpty(String email) {
+    return email == null || email.isEmpty();
+  }
+
+  /**
+   * Get the email to store for the given user, which is only populated if they own the email.
+   *
+   * @param sub         The sub of the user.
+   * @param userDetails The details of the user.
+   * @return The email, or null if it is owned by another user.
+   */
+  private String getOwnedEmail(String sub, UserAccountDetailsDto userDetails) {
+    String email = userDetails.getEmail();
+
+    // Cognito only allows a single verified holder, so no lookup is needed when verified.
+    if (isEmpty(email) || userDetails.isEmailVerified()) {
+      return email;
+    }
+
+    String ownerSub = EmailHolder.from(cognitoService.getUser(email)).sub();
+
+    if (sub.equals(ownerSub)) {
+      return email;
+    }
+
+    log.info("Email held by user '{}' is owned by user '{}', storing without an email.", sub,
+        ownerSub);
+    metricsService.incrementEmailWithheldCounter();
+    return null;
   }
 
   /**
@@ -642,7 +742,8 @@ public class UserAccountService {
         });
         accountDetailsRepository.deleteBySub(sub);
       }
-      case "AdminCreateUser", "SignUp", "AdminUpdateUserAttributes", "UpdateUserAttributes" -> {
+      case "AdminCreateUser", "SignUp", "ConfirmSignUp", "AdminUpdateUserAttributes",
+          "UpdateUserAttributes" -> {
         UserAccountDetailsDto userDetails = cognitoService.getUserDetails(sub, false, false);
 
         // Accounts which had their email reassigned are only published once the upsert has been
@@ -650,7 +751,7 @@ public class UserAccountService {
         AccountDetailsUpsertResult result = accountDetailsRepository.upsertBySub(
             AccountDetailsUpsertRequest.builder()
                 .sub(sub)
-                .email(userDetails.getEmail())
+                .email(getOwnedEmail(sub, userDetails))
                 .traineeId(userDetails.getTraineeId())
                 .forename(userDetails.getForenames())
                 .surname(userDetails.getSurname())

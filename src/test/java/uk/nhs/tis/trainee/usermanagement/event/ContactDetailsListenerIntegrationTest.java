@@ -23,6 +23,7 @@ package uk.nhs.tis.trainee.usermanagement.event;
 
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
@@ -40,6 +41,7 @@ import io.awspring.cloud.sns.core.SnsTemplate;
 import io.awspring.cloud.sqs.operations.SqsTemplate;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -63,6 +65,10 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import software.amazon.awssdk.services.cognitoidentityprovider.model.AdminDeleteUserRequest;
 import software.amazon.awssdk.services.cognitoidentityprovider.model.AdminListUserAuthEventsResponse;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.AttributeType;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.AuthEventType;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.EventResponseType;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.EventType;
 import software.amazon.awssdk.services.sqs.SqsAsyncClient;
 import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
 import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
@@ -86,8 +92,10 @@ class ContactDetailsListenerIntegrationTest {
   private static final String TRAINEE_ID = UUID.randomUUID().toString();
   private static final String USER_EMAIL_OLD = "old@example.com";
   private static final String USER_EMAIL_NEW = "new@example.com";
+  private static final String FORENAMES_NEW = "New Forenames";
+  private static final String SURNAME_NEW = "New Surname";
 
-  private static final String ABANDONED_ID = UUID.randomUUID().toString();
+  private static final String UNLINKED_ID = UUID.randomUUID().toString();
   private static final String DUPLICATE_ID = UUID.randomUUID().toString();
   private static final String LINKED_ID = UUID.randomUUID().toString();
 
@@ -196,16 +204,16 @@ class ContactDetailsListenerIntegrationTest {
         AdminListUserAuthEventsResponse.builder().build());
 
     sendUpdateWithEmailHolder(UserAccountDetailsDto.builder()
-        .id(ABANDONED_ID)
+        .id(UNLINKED_ID)
         .userStatus("UNCONFIRMED")
         .build());
 
-    awaitEvent(AccountEventType.ABANDONED_ACCOUNT_DELETED, ABANDONED_ID);
+    awaitEvent(AccountEventType.ABANDONED_ACCOUNT_DELETED, UNLINKED_ID);
     awaitMessageAcknowledged();
 
     ArgumentCaptor<AdminDeleteUserRequest> deleteCaptor = ArgumentCaptor.captor();
     verify(cognitoService).adminDeleteUser(deleteCaptor.capture());
-    assertThat("Unexpected deleted user.", deleteCaptor.getValue().username(), is(ABANDONED_ID));
+    assertThat("Unexpected deleted user.", deleteCaptor.getValue().username(), is(UNLINKED_ID));
     verify(cognitoService).updateAttributes(eq(USER_ID), any());
   }
 
@@ -226,12 +234,77 @@ class ContactDetailsListenerIntegrationTest {
   }
 
   @Test
+  void shouldRecordConflictWhenEmailHolderIsVerifiedButNotLinked() {
+    sendUpdateWithEmailHolder(UserAccountDetailsDto.builder()
+        .id(UNLINKED_ID)
+        .userStatus("CONFIRMED")
+        .emailVerified(true)
+        .build());
+
+    awaitEvent(AccountEventType.EMAIL_UPDATE_CONFLICT, UNLINKED_ID);
+    awaitMessageAcknowledged();
+
+    verify(cognitoService, never()).adminDeleteUser(any());
+    verify(cognitoService, never()).updateAttributes(any(), any());
+  }
+
+  @Test
+  void shouldRecordConflictWhenUnlinkedEmailHolderSignedInWithinDefaultInactivityPeriod() {
+    when(cognitoService.adminListUserAuthEvents(any())).thenReturn(
+        AdminListUserAuthEventsResponse.builder()
+            .authEvents(AuthEventType.builder()
+                .creationDate(Instant.now().minus(Duration.ofDays(89)))
+                .eventType(EventType.SIGN_IN)
+                .eventResponse(EventResponseType.PASS)
+                .build())
+            .build());
+
+    sendUpdateWithEmailHolder(UserAccountDetailsDto.builder()
+        .id(UNLINKED_ID)
+        .userStatus("CONFIRMED")
+        .build());
+
+    awaitEvent(AccountEventType.EMAIL_UPDATE_CONFLICT, UNLINKED_ID);
+    awaitMessageAcknowledged();
+
+    verify(cognitoService, never()).adminDeleteUser(any());
+    verify(cognitoService, never()).updateAttributes(any(), any());
+  }
+
+  @Test
+  void shouldOnlyUpdateNamesWhenEmailAlreadyHeldAlongsideAbandonedAccount() {
+    saveAccount(USER_ID, USER_EMAIL_NEW);
+
+    when(cognitoService.listUsersByEmail(USER_EMAIL_NEW)).thenReturn(List.of(
+        UserAccountDetailsDto.builder().id(UNLINKED_ID).email(USER_EMAIL_NEW).build(),
+        UserAccountDetailsDto.builder()
+            .id(USER_ID)
+            .traineeId(TRAINEE_ID)
+            .email(USER_EMAIL_NEW)
+            .emailVerified(true)
+            .build()));
+
+    sendContactDetailsUpdate();
+
+    awaitMessageAcknowledged();
+
+    ArgumentCaptor<List<AttributeType>> attributesCaptor = ArgumentCaptor.captor();
+    verify(cognitoService).updateAttributes(eq(USER_ID), attributesCaptor.capture());
+    assertThat("Unexpected updated attributes.", attributesCaptor.getValue(), containsInAnyOrder(
+        AttributeType.builder().name("given_name").value(FORENAMES_NEW).build(),
+        AttributeType.builder().name("family_name").value(SURNAME_NEW).build()));
+    verify(cognitoService, never()).adminDeleteUser(any());
+    assertThat("Unexpected account event count.",
+        mongoTemplate.count(new Query(), AccountEvent.class), is(0L));
+  }
+
+  @Test
   void shouldKeepDuplicateHoldingCurrentEmailWhenAbandonedAccountAlsoHoldsIt() {
     saveAccount(USER_ID, USER_EMAIL_OLD);
     saveAccount(DUPLICATE_ID, null);
 
     when(cognitoService.listUsersByEmail(USER_EMAIL_NEW)).thenReturn(List.of(
-        UserAccountDetailsDto.builder().id(ABANDONED_ID).email(USER_EMAIL_NEW).build(),
+        UserAccountDetailsDto.builder().id(UNLINKED_ID).email(USER_EMAIL_NEW).build(),
         UserAccountDetailsDto.builder()
             .id(USER_ID)
             .traineeId(TRAINEE_ID)
@@ -283,7 +356,7 @@ class ContactDetailsListenerIntegrationTest {
   }
 
   /**
-   * Send a contact details update for the trainee with the new email.
+   * Send a contact details update for the trainee with the new email and names.
    */
   private void sendContactDetailsUpdate() {
     sqsTemplate.send(CONTACT_DETAILS_QUEUE, """
@@ -291,11 +364,13 @@ class ContactDetailsListenerIntegrationTest {
           "record": {
             "data": {
               "id": "%s",
-              "email": "%s"
+              "email": "%s",
+              "forenames": "%s",
+              "surname": "%s"
             }
           }
         }
-        """.formatted(TRAINEE_ID, USER_EMAIL_NEW));
+        """.formatted(TRAINEE_ID, USER_EMAIL_NEW, FORENAMES_NEW, SURNAME_NEW));
   }
 
   /**

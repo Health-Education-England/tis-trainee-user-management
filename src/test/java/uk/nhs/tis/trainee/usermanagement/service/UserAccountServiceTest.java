@@ -59,6 +59,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -151,6 +152,8 @@ class UserAccountServiceTest {
     service = spy(new UserAccountService(cognitoService, USER_POOL_ID, eventPublishService,
         metricsService, auditService, accountEventRepository, accountDetailsRepository,
         accountEventMapper, abandonedAccountPolicy));
+
+    when(cognitoService.getUser(any())).thenReturn(buildHolder(USER_ID_1, false, null));
   }
 
   /**
@@ -268,6 +271,33 @@ class UserAccountServiceTest {
     verify(auditService).abandonedAccountDeleted(USER_ID_1, TRAINEE_ID_1, USER_ID_2, newEmail);
     verify(auditService).accountEmailUpdated(USER_ID_1, TRAINEE_ID_1, EMAIL, newEmail);
     verify(eventPublishService).publishEmailUpdateEvent(USER_ID_1, TRAINEE_ID_1, EMAIL, newEmail);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"SIGN_IN, FAIL", "SIGN_UP, PASS"})
+  void shouldDeleteEmailHolderWhenRecentAuthEventIsNotSuccessfulSignIn(EventType eventType,
+      EventResponseType eventResponse) {
+    String newEmail = "new.email@example.com";
+
+    when(cognitoService.adminListUserAuthEvents(any())).thenReturn(
+        AdminListUserAuthEventsResponse.builder()
+            .authEvents(AuthEventType.builder()
+                .creationDate(Instant.now())
+                .eventType(eventType)
+                .eventResponse(eventResponse)
+                .build())
+            .build());
+    when(cognitoService.getUserDetails(USER_ID_1)).thenReturn(
+        UserAccountDetailsDto.builder().id(USER_ID_1).traineeId(TRAINEE_ID_1).build());
+    when(cognitoService.listUsersByEmail(newEmail)).thenReturn(List.of(
+        UserAccountDetailsDto.builder().id(USER_ID_2).userStatus(CONFIRMED.toString()).build()));
+
+    service.updateContactDetails(USER_ID_1, newEmail, FORENAMES_1, SURNAME_1);
+
+    ArgumentCaptor<AdminDeleteUserRequest> deleteCaptor = ArgumentCaptor.captor();
+    verify(cognitoService).adminDeleteUser(deleteCaptor.capture());
+    assertThat("Unexpected deleted user.", deleteCaptor.getValue().username(), is(USER_ID_2));
+    verify(cognitoService).updateAttributes(eq(USER_ID_1), any());
   }
 
   @Test
@@ -1340,7 +1370,7 @@ class UserAccountServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
+  @ValueSource(strings = {"AdminCreateUser", "SignUp", "ConfirmSignUp", "AdminUpdateUserAttributes",
       "UpdateUserAttributes"})
   void shouldThrowWhenUserNotFoundForCreateOrUpdateEvent(String apiName) {
     AdditionalEventData additionalEventData = new AdditionalEventData(USER_ID_1);
@@ -1358,7 +1388,7 @@ class UserAccountServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
+  @ValueSource(strings = {"AdminCreateUser", "SignUp", "ConfirmSignUp", "AdminUpdateUserAttributes",
       "UpdateUserAttributes"})
   void shouldUpsertAccountForCreateOrUpdateEvent(String apiName) {
     String newEmail = "new@example.com";
@@ -1397,7 +1427,7 @@ class UserAccountServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
+  @ValueSource(strings = {"AdminCreateUser", "SignUp", "ConfirmSignUp", "AdminUpdateUserAttributes",
       "UpdateUserAttributes"})
   void shouldPublishAccountUpdateEventForCreateOrUpdateEvent(String apiName) {
     String newEmail = "email@email.com";
@@ -1435,7 +1465,7 @@ class UserAccountServiceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"AdminCreateUser", "SignUp", "AdminUpdateUserAttributes",
+  @ValueSource(strings = {"AdminCreateUser", "SignUp", "ConfirmSignUp", "AdminUpdateUserAttributes",
       "UpdateUserAttributes"})
   void shouldPublishDisplacedAccountsAfterUpsertWhenCreateOrUpdateEvent(String apiName) {
     String newEmail = "email@email.com";
@@ -1551,11 +1581,162 @@ class UserAccountServiceTest {
     CognitoEventDto event = new CognitoEventDto("SignUp", Instant.now(), additionalEventData);
     service.updateAccountDetails(event);
 
+    verify(cognitoService, never()).getUser(any());
     verify(accountDetailsRepository).upsertBySub(any(AccountDetailsUpsertRequest.class));
     verify(eventPublishService, times(1))
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
     verify(eventPublishService)
         .publishAccountUpdateEvent(accountId, USER_ID_1, email, TRAINEE_ID_2, null, null);
+  }
+
+  @Test
+  void shouldUpsertWithoutEmailWhenEmailOwnedByAnotherUser() {
+    when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(
+        UserAccountDetailsDto.builder().id(USER_ID_1).email(EMAIL).forenames(FORENAMES_1).build());
+    when(cognitoService.getUser(EMAIL)).thenReturn(buildHolder(USER_ID_2, true, TRAINEE_ID_2));
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(new AccountDetailsUpsertResult(
+        AccountDetails.builder().sub(USER_ID_1).build(), List.of()));
+
+    service.updateAccountDetails(new CognitoEventDto("AdminUpdateUserAttributes", Instant.now(),
+        new AdditionalEventData(USER_ID_1)));
+
+    verify(accountDetailsRepository).upsertBySub(
+        AccountDetailsUpsertRequest.builder().sub(USER_ID_1).forename(FORENAMES_1).build());
+    verify(metricsService).incrementEmailWithheldCounter();
+  }
+
+  @Test
+  void shouldUpsertWithEmailWhenVerified() {
+    when(cognitoService.getUserDetails(USER_ID_1, false, false)).thenReturn(
+        UserAccountDetailsDto.builder().id(USER_ID_1).email(EMAIL).emailVerified(true).build());
+    when(accountDetailsRepository.upsertBySub(any())).thenReturn(new AccountDetailsUpsertResult(
+        AccountDetails.builder().sub(USER_ID_1).build(), List.of()));
+
+    service.updateAccountDetails(new CognitoEventDto("AdminUpdateUserAttributes", Instant.now(),
+        new AdditionalEventData(USER_ID_1)));
+
+    verify(accountDetailsRepository).upsertBySub(
+        AccountDetailsUpsertRequest.builder().sub(USER_ID_1).email(EMAIL).build());
+    verify(cognitoService, never()).getUser(any());
+    verify(metricsService, never()).incrementEmailWithheldCounter();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void shouldOnlyUpsertEmailForOwnerWhenHoldersOnSamePage(boolean ownerFirst) {
+    UserType owner = buildHolder(USER_ID_1, true, null);
+    UserType other = buildHolder(USER_ID_2, false, TRAINEE_ID_2);
+
+    List<List<AccountDetailsUpsertRequest>> batches = reconcilePages(
+        List.of(ownerFirst ? List.of(owner, other) : List.of(other, owner)));
+
+    assertThat("Unexpected requests.", batches.get(0), containsInAnyOrder(
+        AccountDetailsUpsertRequest.builder().sub(USER_ID_1).email(EMAIL).build(),
+        AccountDetailsUpsertRequest.builder().sub(USER_ID_2).traineeId(TRAINEE_ID_2).build()));
+    verify(metricsService).setDuplicateEmails(1);
+  }
+
+  @Test
+  void shouldNotUpsertEmailWhenOwnerOnEarlierPage() {
+    List<List<AccountDetailsUpsertRequest>> batches = reconcilePages(List.of(
+        List.of(buildHolder(USER_ID_1, true, null)),
+        List.of(buildHolder(USER_ID_2, false, TRAINEE_ID_2))));
+
+    assertThat("Unexpected owner email.", batches.get(0).get(0).email(), is(EMAIL));
+    assertThat("Unexpected other email.", batches.get(1).get(0).email(), nullValue());
+    verify(metricsService).setDuplicateEmails(1);
+  }
+
+  @Test
+  void shouldUpsertEmailToDisplacePreviousHolderWhenOwnerOnLaterPage() {
+    List<List<AccountDetailsUpsertRequest>> batches = reconcilePages(List.of(
+        List.of(buildHolder(USER_ID_2, false, null)),
+        List.of(buildHolder(USER_ID_1, false, TRAINEE_ID_1))));
+
+    assertThat("Unexpected first email.", batches.get(0).get(0).email(), is(EMAIL));
+    assertThat("Unexpected owner email.", batches.get(1).get(0).email(), is(EMAIL));
+    verify(metricsService).setDuplicateEmails(1);
+  }
+
+  @Test
+  void shouldReportNoDuplicatesWhenSameUserReturnedTwice() {
+    List<List<AccountDetailsUpsertRequest>> batches = reconcilePages(List.of(
+        List.of(buildHolder(USER_ID_1, false, null)),
+        List.of(buildHolder(USER_ID_1, false, null))));
+
+    assertThat("Unexpected email.", batches.get(1).get(0).email(), is(EMAIL));
+    verify(metricsService).setDuplicateEmails(0);
+  }
+
+  @ParameterizedTest
+  @NullAndEmptySource
+  void shouldNotReportDuplicatesWhenReconcilingUsersWithoutEmails(String email) {
+    List<List<AccountDetailsUpsertRequest>> batches = reconcilePages(List.of(List.of(
+        buildHolder(USER_ID_1, email, false, null), buildHolder(USER_ID_2, email, false, null))));
+
+    assertThat("Unexpected requests.", batches.get(0), containsInAnyOrder(
+        AccountDetailsUpsertRequest.builder().sub(USER_ID_1).email(email).build(),
+        AccountDetailsUpsertRequest.builder().sub(USER_ID_2).email(email).build()));
+    verify(metricsService).setDuplicateEmails(0);
+  }
+
+  /**
+   * Reconcile the account details with the given pages of Cognito users.
+   *
+   * @param pages The pages of users.
+   * @return The batches of upsert requests, one per page.
+   */
+  private List<List<AccountDetailsUpsertRequest>> reconcilePages(List<List<UserType>> pages) {
+    when(cognitoService.listUsers(any())).thenAnswer(inv -> {
+      String token = inv.getArgument(0, ListUsersRequest.class).paginationToken();
+      int page = token == null ? 0 : Integer.parseInt(token);
+      return ListUsersResponse.builder()
+          .users(pages.get(page))
+          .paginationToken(page + 1 < pages.size() ? String.valueOf(page + 1) : null)
+          .build();
+    });
+    when(accountDetailsRepository.bulkUpsertBySub(any())).thenReturn(mock(BulkWriteResult.class));
+
+    service.reconcileAccountDetails();
+
+    ArgumentCaptor<List<AccountDetailsUpsertRequest>> captor = ArgumentCaptor.captor();
+    verify(accountDetailsRepository, times(pages.size())).bulkUpsertBySub(captor.capture());
+    return captor.getAllValues();
+  }
+
+  /**
+   * Build a Cognito user holding the test email.
+   *
+   * @param sub       The sub of the user.
+   * @param verified  Whether the email is verified.
+   * @param traineeId The linked trainee ID, or null if not linked.
+   * @return The built user.
+   */
+  private static UserType buildHolder(String sub, boolean verified, String traineeId) {
+    return buildHolder(sub, EMAIL, verified, traineeId);
+  }
+
+  /**
+   * Build a Cognito user holding the given email.
+   *
+   * @param sub       The sub of the user.
+   * @param email     The email held by the user, or null if they have no email.
+   * @param verified  Whether the email is verified.
+   * @param traineeId The linked trainee ID, or null if not linked.
+   * @return The built user.
+   */
+  private static UserType buildHolder(String sub, String email, boolean verified,
+      String traineeId) {
+    return UserType.builder()
+        .attributes(Stream.of(
+                AttributeType.builder().name(ATTRIBUTE_USER_ID).value(sub).build(),
+                AttributeType.builder().name(ATTRIBUTE_EMAIL).value(email).build(),
+                AttributeType.builder().name(ATTRIBUTE_EMAIL_VERIFIED)
+                    .value(String.valueOf(verified)).build(),
+                AttributeType.builder().name(ATTRIBUTE_TRAINEE_ID).value(traineeId).build())
+            .filter(attribute -> attribute.value() != null)
+            .toList())
+        .build();
   }
 
   @Test

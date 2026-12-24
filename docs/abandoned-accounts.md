@@ -1,9 +1,43 @@
 # Abandoned Cognito Accounts
 
-Status: **WI-1 to WI-3 implemented** (WI-3 without the optional clean-up), the rest is proposed. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
+Status: **WI-1 to WI-3 implemented** on `fix/abandonedDuplicated` (WI-3 without the optional
+clean-up), not yet reviewed or released. The rest is proposed. See [Progress](#progress).
+
+"PR 1" is #206 (`fix/displacedAccountEmail`), merged 21 December 2026. "PR 2" is #204
+(`feat/handleAccountDelete`, soft delete), still open.
 
 Related: [duplicate-cognito-emails.md](duplicate-cognito-emails.md). This document depends on its
-WI-1 (`emailVerified`) and WI-4 (`listUsersByEmail`, owner resolution).
+WI-1 (`emailVerified`) and WI-4 (`listUsersByEmail`, owner resolution), which are both implemented on
+the same branch.
+
+## Progress
+
+As of 24 December 2026.
+
+| Item | Status | Remaining |
+|------|--------|-----------|
+| WI-1 Classifier | Implemented | Confirm the thresholds (§9). |
+| WI-2 Contact details conflicts | Implemented | Alarm on `account.email.conflict` (see below). |
+| WI-3 De-duplication | Implemented | Optional clean-up of abandoned holders not built. |
+| WI-4 Trainee Support deletion | Not started | Service response and `tis-admins-ui`. |
+| WI-5 Bulk clean-up job (optional) | Not started | All. The policy already supports the grace period. |
+| WI-6 One-off remediation | Not confirmed | Operational, needs prod access. |
+| WI-7 Sign-up prevention (optional) | Not started | `tis-lambda`. |
+
+The problems in §4: P1, P2, P3 and P5 are fixed on the branch. P4 needs WI-4.
+
+### Before this branch can be released
+
+1. Open a PR. CI must run `./gradlew check` with the real TIS libraries. So far the full check has only
+   passed locally with `-PstubTisLibs` (see the README), which replaces the TIS security and profile
+   client libraries with stubs.
+2. Add an alarm on the `account.email.conflict` metric. Genuine conflicts are now acknowledged and no
+   longer reach the DLQ, so without an alarm nobody is told that the trainee's update was dropped.
+3. Agree the merge order with #204. The two branches conflict in `UserAccountService`, the
+   `AccountDetails` repository classes and their tests. Whichever merges second must:
+   - keep both the email ownership rule and the soft delete rules when resolving
+     `updateAccountDetails` and `reconcileAccountDetails`;
+   - bump the version again, as both branches use `2.15.0`.
 
 ## 1. Summary
 
@@ -24,7 +58,9 @@ An account is **abandoned** only if **all** of these are true:
 | 3 | No successful sign-in within the inactivity period (default `P90D`). | Protects accounts still in use. Uses the existing `getLastSuccessfulSignIn`. |
 | 4 | Created before the grace period (default `P7D`). Not applied to contact details conflicts (see §5 WI-2). | Protects sign-ups in progress. Confirmation codes expire after 24 hours. |
 
-Both periods are configurable under `application.accounts.abandoned.*`.
+Both periods are configurable under `application.accounts.abandoned.*`. The environment variables that
+override them are not in `.aws/task-definition-template.json`, so deployed environments use the
+defaults until they are added there.
 
 These are **never** abandoned:
 - any account with `custom:tisId`, including admin-created `FORCE_CHANGE_PASSWORD` accounts;
@@ -58,6 +94,8 @@ example when several profiles share the email, and need a separate investigation
 
 ### WI-1: Abandoned account classifier
 
+**Implemented** in `AbandonedAccountPolicy` and `AbandonedAccountProperties`.
+
 - Add a small component in `service/`, for example `AbandonedAccountPolicy`, that takes a
   `UserType` (or `UserAccountDetailsDto` with `emailVerified`) and returns a classification:
   `ABANDONED`, `ACTIVE`, or `LINKED`, with the reason for logging.
@@ -66,6 +104,9 @@ example when several profiles share the email, and need a separate investigation
   second). Run it only for candidates that pass conditions 1 and 2.
 
 ### WI-2: Contact details conflict handling (`updateContactDetails`)
+
+**Implemented.** Audit event types: `ABANDONED_ACCOUNT_DELETED` and `EMAIL_UPDATE_CONFLICT`. Metrics:
+`account.abandoned.delete` and `account.email.conflict`.
 
 Replace the single-account check with:
 
@@ -102,8 +143,8 @@ Notes:
 - Nothing is written to B before it is deleted. Deletes by username use the read-only MFA lookup
   from duplicate-cognito-emails.md WI-5, and abandoned holders are not looked up at all.
 - MongoDB and downstream services are updated through the normal events: `AdminDeleteUser` for B
-  (soft delete in PR 2) and `AdminUpdateUserAttributes` for the target. With PR 1 these can arrive
-  in either order safely.
+  (a permanent delete until PR 2 makes it a soft delete) and `AdminUpdateUserAttributes` for the
+  target. With PR 1 these can arrive in either order safely.
 
 ### WI-3: De-duplication
 
@@ -114,6 +155,8 @@ Notes:
   - Several duplicates hold it: the verified one is the main account. If none is verified, the
     main account is uncertain and nothing is deleted.
   - This avoids the `AdminGetUser` fallback (MAU) that `getUserDetails(email)` could trigger.
+  - If no duplicate holds the current email, nothing is deleted and the message still ends in the
+    DLQ, as before.
 - Optional, **not implemented**: also delete abandoned holders of the current email, using the WI-2
   step 3 logic.
 
@@ -137,10 +180,12 @@ Notes:
 
 ### WI-6: One-off remediation
 
-1. Delete the 2 known B accounts from the prod duplicate pairs:
+1. Delete the 2 known B accounts from the prod duplicate pairs. Releasing WI-2 does not do this: A
+   already holds the email, so a contact details update never looks at B.
    `aws cognito-idp admin-delete-user --user-pool-id <pool> --username <B sub/username>`.
 2. Find the contact details DLQ messages containing `is already in use by user`. For each one,
-   confirm the blocking account matches §2, delete it, then redrive the message.
+   confirm the blocking account matches §2, delete it, then redrive the message. Once WI-2 is
+   released, redriving is enough, because abandoned holders are deleted automatically.
 3. Once PR 2 is released, run reconcile to tidy MongoDB and publish deletes.
 
 ### WI-7 (optional): Prevention in `tis-lambda`
@@ -152,6 +197,14 @@ endpoint or `ListUsers` on `custom:tisId`. Check that this attribute can be filt
 because custom attributes usually can't be.
 
 ## 6. Acceptance Criteria
+
+| Criterion | Status |
+|-----------|--------|
+| 1, 2, 3, 4, 7 | Met, with unit and integration tests. |
+| 5 | The grace period is unit tested in the policy. The job (WI-5) is not built. |
+| 6 | Not started (WI-5). |
+| 8 | Partly met. A delete event is published, but the row is permanently deleted until PR 2. |
+| 9 | Met locally with stubbed TIS libraries, to be confirmed in CI. |
 
 1. **Given** trainee account A (tisId, verified) has email `Y`, and abandoned account B has `X`,
    **when** a contact details update sets the trainee's email to `X`,
@@ -198,13 +251,13 @@ because custom attributes usually can't be.
 
 ## 8. Sequencing
 
-1. WI-6 steps 1 and 2: operational, can be done now.
-2. duplicate-cognito-emails.md WI-1 and WI-4, which are prerequisites.
-3. WI-1 and WI-2 in one PR. This removes the main source of DLQ messages.
-4. WI-3.
-5. WI-4 (service + `tis-admins-ui`).
-6. WI-5 dry-run, then scheduling.
-7. WI-7.
+1. ~~duplicate-cognito-emails.md WI-1 and WI-4, WI-1 to WI-3 here~~: implemented on
+   `fix/abandonedDuplicated`. Release it after the steps in [Progress](#progress).
+2. WI-6 steps 1 and 2: operational, can be done now.
+3. WI-6 step 3, once PR 2 is released.
+4. WI-4 (service + `tis-admins-ui`).
+5. WI-5 dry-run, then scheduling.
+6. WI-7.
 
 Version bumps follow CLAUDE.md: new behaviour gives a minor bump, fix-only PRs a patch bump.
 
@@ -216,6 +269,9 @@ Version bumps follow CLAUDE.md: new behaviour gives a minor bump, fix-only PRs a
   unverified? Currently it does not (see WI-2 notes).
 - Is deleting an in-progress sign-up during a contact details update acceptable? The trainee keeps
   their real account, which now has the new email. Currently it is deleted (see WI-2 notes).
+- What should happen when the trainee's own account already holds the new email but it is unverified?
+  Currently only the names are updated, so the email stays unverified and no conflict is recorded,
+  even if another account holds the same email verified.
 - Audit: does Trainee Support need to see `ABANDONED_ACCOUNT_DELETED` events in the admin UI?
 - Cognito quotas for `AdminDeleteUser` and `AdminListUserAuthEvents` at bulk clean-up volume.
 

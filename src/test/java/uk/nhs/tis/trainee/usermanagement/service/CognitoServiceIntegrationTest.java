@@ -71,6 +71,9 @@ class CognitoServiceIntegrationTest {
   @MockitoBean
   private CognitoIdentityProviderClient cognitoClient;
 
+  @MockitoBean
+  private EventPublishService eventPublishService;
+
   @Test
   void shouldListAllUsersHoldingEmailWithVerificationState() {
     when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenReturn(

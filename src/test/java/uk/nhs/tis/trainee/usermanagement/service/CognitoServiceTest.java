@@ -581,6 +581,13 @@ class CognitoServiceTest {
     }
 
     @Test
+    void shouldGetSameUserRegardlessOfOrderWhenHoldersOtherwiseEqual() {
+      assertOwner(
+          holder("sub-1", false, null, CREATED),
+          holder("sub-2", false, null, CREATED));
+    }
+
+    @Test
     void shouldListAllPagesOfUsersByEmail() {
       ArgumentCaptor<ListUsersRequest> requestCaptor = ArgumentCaptor.captor();
       when(cognitoClient.listUsers(requestCaptor.capture()))
