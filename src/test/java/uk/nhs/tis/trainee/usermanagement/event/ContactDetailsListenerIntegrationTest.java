@@ -29,19 +29,24 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testcontainers.containers.localstack.LocalStackContainer.Service.SQS;
+import static software.amazon.awssdk.services.sqs.model.QueueAttributeName.APPROXIMATE_NUMBER_OF_MESSAGES;
+import static software.amazon.awssdk.services.sqs.model.QueueAttributeName.APPROXIMATE_NUMBER_OF_MESSAGES_NOT_VISIBLE;
 
 import io.awspring.cloud.sns.core.SnsTemplate;
 import io.awspring.cloud.sqs.operations.SqsTemplate;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
@@ -56,7 +61,10 @@ import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.AdminDeleteUserRequest;
 import software.amazon.awssdk.services.cognitoidentityprovider.model.AdminListUserAuthEventsResponse;
+import software.amazon.awssdk.services.sqs.SqsAsyncClient;
+import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
 import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
 import uk.nhs.tis.trainee.usermanagement.dto.UserAccountDetailsDto;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
@@ -78,6 +86,10 @@ class ContactDetailsListenerIntegrationTest {
   private static final String TRAINEE_ID = UUID.randomUUID().toString();
   private static final String USER_EMAIL_OLD = "old@example.com";
   private static final String USER_EMAIL_NEW = "new@example.com";
+
+  private static final String ABANDONED_ID = UUID.randomUUID().toString();
+  private static final String DUPLICATE_ID = UUID.randomUUID().toString();
+  private static final String LINKED_ID = UUID.randomUUID().toString();
 
   @Container
   @ServiceConnection
@@ -111,6 +123,9 @@ class ContactDetailsListenerIntegrationTest {
 
   @Autowired
   private SqsTemplate sqsTemplate;
+
+  @Autowired
+  private SqsAsyncClient sqsAsyncClient;
 
   @MockitoBean
   private CognitoService cognitoService;
@@ -177,27 +192,76 @@ class ContactDetailsListenerIntegrationTest {
 
   @Test
   void shouldDeleteAbandonedEmailHolderWhenContactDetailsUpdated() {
-    when(cognitoService.getUserDetails("abandonedId", false, true, false)).thenReturn(
-        UserAccountDetailsDto.builder().mfaStatus("NO_MFA").userStatus("UNCONFIRMED").build());
     when(cognitoService.adminListUserAuthEvents(any())).thenReturn(
         AdminListUserAuthEventsResponse.builder().build());
 
-    sendUpdateWithEmailHolder(UserAccountDetailsDto.builder().id("abandonedId").build());
+    sendUpdateWithEmailHolder(UserAccountDetailsDto.builder()
+        .id(ABANDONED_ID)
+        .userStatus("UNCONFIRMED")
+        .build());
 
-    awaitEvent(AccountEventType.ABANDONED_ACCOUNT_DELETED, "abandonedId");
-    await().atMost(Duration.ofSeconds(10)).untilAsserted(
-        () -> verify(cognitoService).updateAttributes(eq(USER_ID), any()));
-    verify(cognitoService).adminDeleteUser(any());
+    awaitEvent(AccountEventType.ABANDONED_ACCOUNT_DELETED, ABANDONED_ID);
+    awaitMessageAcknowledged();
+
+    ArgumentCaptor<AdminDeleteUserRequest> deleteCaptor = ArgumentCaptor.captor();
+    verify(cognitoService).adminDeleteUser(deleteCaptor.capture());
+    assertThat("Unexpected deleted user.", deleteCaptor.getValue().username(), is(ABANDONED_ID));
+    verify(cognitoService).updateAttributes(eq(USER_ID), any());
   }
 
   @Test
-  void shouldRecordConflictWhenEmailHolderIsLinked() {
+  void shouldRecordConflictWithoutRedeliveryWhenEmailHolderIsLinked() {
     sendUpdateWithEmailHolder(
-        UserAccountDetailsDto.builder().id("linkedId").traineeId("otherTrainee").build());
+        UserAccountDetailsDto.builder().id(LINKED_ID).traineeId("otherTrainee").build());
 
-    awaitEvent(AccountEventType.EMAIL_UPDATE_CONFLICT, "linkedId");
+    awaitEvent(AccountEventType.EMAIL_UPDATE_CONFLICT, LINKED_ID);
+    awaitMessageAcknowledged();
+
+    long conflictCount = mongoTemplate.count(
+        eventQuery(AccountEventType.EMAIL_UPDATE_CONFLICT), AccountEvent.class);
+    assertThat("Unexpected conflict event count.", conflictCount, is(1L));
+    verify(cognitoService, times(1)).listUsersByEmail(USER_EMAIL_NEW);
     verify(cognitoService, never()).adminDeleteUser(any());
     verify(cognitoService, never()).updateAttributes(any(), any());
+  }
+
+  @Test
+  void shouldKeepDuplicateHoldingCurrentEmailWhenAbandonedAccountAlsoHoldsIt() {
+    saveAccount(USER_ID, USER_EMAIL_OLD);
+    saveAccount(DUPLICATE_ID, null);
+
+    when(cognitoService.listUsersByEmail(USER_EMAIL_NEW)).thenReturn(List.of(
+        UserAccountDetailsDto.builder().id(ABANDONED_ID).email(USER_EMAIL_NEW).build(),
+        UserAccountDetailsDto.builder()
+            .id(USER_ID)
+            .traineeId(TRAINEE_ID)
+            .email(USER_EMAIL_NEW)
+            .emailVerified(true)
+            .build()));
+    when(cognitoService.getUserDetails(DUPLICATE_ID, false, true, false)).thenReturn(
+        UserAccountDetailsDto.builder().mfaStatus("NO_MFA").userStatus("CONFIRMED").build());
+
+    sendContactDetailsUpdate();
+
+    awaitMessageAcknowledged();
+
+    ArgumentCaptor<AdminDeleteUserRequest> deleteCaptor = ArgumentCaptor.captor();
+    verify(cognitoService).adminDeleteUser(deleteCaptor.capture());
+    assertThat("Unexpected deleted user.", deleteCaptor.getValue().username(), is(DUPLICATE_ID));
+  }
+
+  /**
+   * Store the account details of a user account linked to the trainee.
+   *
+   * @param sub   The ID of the user account.
+   * @param email The email of the user account, may be null.
+   */
+  private void saveAccount(String sub, String email) {
+    mongoTemplate.save(AccountDetails.builder()
+        .sub(sub)
+        .traineeId(TRAINEE_ID)
+        .email(email)
+        .build());
   }
 
   /**
@@ -206,11 +270,7 @@ class ContactDetailsListenerIntegrationTest {
    * @param holder The other account.
    */
   private void sendUpdateWithEmailHolder(UserAccountDetailsDto holder) {
-    mongoTemplate.save(AccountDetails.builder()
-        .sub(USER_ID)
-        .traineeId(TRAINEE_ID)
-        .email(USER_EMAIL_OLD)
-        .build());
+    saveAccount(USER_ID, USER_EMAIL_OLD);
 
     when(cognitoService.getUserDetails(USER_ID)).thenReturn(UserAccountDetailsDto.builder()
         .id(USER_ID)
@@ -219,6 +279,13 @@ class ContactDetailsListenerIntegrationTest {
         .build());
     when(cognitoService.listUsersByEmail(USER_EMAIL_NEW)).thenReturn(List.of(holder));
 
+    sendContactDetailsUpdate();
+  }
+
+  /**
+   * Send a contact details update for the trainee with the new email.
+   */
+  private void sendContactDetailsUpdate() {
     sqsTemplate.send(CONTACT_DETAILS_QUEUE, """
         {
           "record": {
@@ -232,21 +299,52 @@ class ContactDetailsListenerIntegrationTest {
   }
 
   /**
+   * Get a query for the user's account events of the given type.
+   *
+   * @param type The event type.
+   * @return The built query.
+   */
+  private Query eventQuery(AccountEventType type) {
+    return Query.query(Criteria.where("userId").is(USER_ID).and("type").is(type));
+  }
+
+  /**
    * Wait for an event to be stored with details of the other account.
    *
    * @param type     The expected event type.
    * @param holderId The expected ID of the other account.
    */
   private void awaitEvent(AccountEventType type, String holderId) {
-    Query query = Query.query(Criteria.where("userId").is(USER_ID).and("type").is(type));
+    await()
+        .atMost(Duration.ofSeconds(10))
+        .untilAsserted(() -> {
+          AccountEvent found = mongoTemplate.findOne(eventQuery(type), AccountEvent.class);
+          assertThat("No account event found.", found, notNullValue());
+          assertThat("Unexpected event detail.", found.detail(),
+              is(new EmailHolderDetail(holderId, USER_EMAIL_NEW)));
+        });
+  }
+
+  /**
+   * Wait for the sent message to be acknowledged. A message which failed processing stays in
+   * flight until its visibility timeout expires, so would not be acknowledged in time.
+   */
+  private void awaitMessageAcknowledged() {
+    String queueUrl = sqsAsyncClient.getQueueUrl(request -> request
+        .queueName(CONTACT_DETAILS_QUEUE)).join().queueUrl();
 
     await()
         .atMost(Duration.ofSeconds(10))
         .untilAsserted(() -> {
-          AccountEvent found = mongoTemplate.findOne(query, AccountEvent.class);
-          assertThat("No account event found.", found, notNullValue());
-          assertThat("Unexpected event detail.", found.detail(),
-              is(new EmailHolderDetail(holderId, USER_EMAIL_NEW)));
+          Map<QueueAttributeName, String> attributes = sqsAsyncClient.getQueueAttributes(
+              request -> request
+                  .queueUrl(queueUrl)
+                  .attributeNames(APPROXIMATE_NUMBER_OF_MESSAGES,
+                      APPROXIMATE_NUMBER_OF_MESSAGES_NOT_VISIBLE)).join().attributes();
+          assertThat("Unexpected waiting messages.",
+              attributes.get(APPROXIMATE_NUMBER_OF_MESSAGES), is("0"));
+          assertThat("Unexpected in flight messages.",
+              attributes.get(APPROXIMATE_NUMBER_OF_MESSAGES_NOT_VISIBLE), is("0"));
         });
   }
 }

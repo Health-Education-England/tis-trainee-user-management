@@ -22,6 +22,7 @@
 package uk.nhs.tis.trainee.usermanagement.config;
 
 import java.time.Duration;
+import java.util.Objects;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -33,4 +34,16 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties("application.accounts.abandoned")
 public record AbandonedAccountProperties(Duration inactivityPeriod, Duration gracePeriod) {
 
+  /**
+   * Validate the configuration, so that missing values fail at startup rather than on first use.
+   *
+   * @param inactivityPeriod How long since the last successful sign-in before an account is
+   *                         inactive.
+   * @param gracePeriod      How long after creation an account is protected as a sign-up in
+   *                         progress.
+   */
+  public AbandonedAccountProperties {
+    Objects.requireNonNull(inactivityPeriod, "An inactivity period is required.");
+    Objects.requireNonNull(gracePeriod, "A grace period is required.");
+  }
 }

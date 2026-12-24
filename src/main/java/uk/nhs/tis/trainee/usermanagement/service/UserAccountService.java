@@ -77,6 +77,7 @@ public class UserAccountService {
 
   private static final String NO_ACCOUNT = "NO_ACCOUNT";
   private static final Integer MAX_LOGIN_EVENTS = 10;
+  private static final int MAX_RATE_LIMIT_RETRIES = 5;
 
   private static final String ATTRIBUTE_EMAIL = "email";
   private static final String ATTRIBUTE_EMAIL_VERIFIED = "email_verified";
@@ -221,7 +222,8 @@ public class UserAccountService {
     }
 
     for (UserAccountDetailsDto holder : emailHolders) {
-      deleteCognitoAccount(holder.getId());
+      // The holder's details are already known, so avoid fetching them again before deleting.
+      deleteCognitoAccount(holder.getId(), holder);
       metricsService.incrementAbandonedDeleteCounter();
       auditService.abandonedAccountDeleted(userId, traineeId, holder.getId(), email);
     }
@@ -367,6 +369,10 @@ public class UserAccountService {
   /**
    * Identifies the main account out of multiple duplicates.
    *
+   * <p>The main account is the duplicate holding the current email. If several duplicates hold it
+   * then only the verified holder is certain. Other accounts holding the current email, such as
+   * abandoned sign-ups, are ignored as they are not linked to the trainee.
+   *
    * @param traineeId    The ID of the trainee.
    * @param accountIds   The list of identified duplicates.
    * @param currentEmail The current email of the trainee.
@@ -374,21 +380,24 @@ public class UserAccountService {
    */
   private String identifyMainAccount(String traineeId, Set<String> accountIds,
       String currentEmail) {
-    String currentEmailId = null;
+    List<UserAccountDetailsDto> currentEmailAccounts = cognitoService
+        .listUsersByEmail(currentEmail).stream()
+        .filter(holder -> accountIds.contains(holder.getId()))
+        .toList();
 
-    try {
-      UserAccountDetailsDto currentEmailAccount = cognitoService.getUserDetails(currentEmail);
-      currentEmailId = currentEmailAccount.getId();
-    } catch (UserNotFoundException e) {
-      log.info("No existing account found for trainee {} matching current TIS email '{}'.",
-          traineeId, currentEmail);
-    }
+    Optional<String> currentEmailId = currentEmailAccounts.stream()
+        .filter(holder -> currentEmailAccounts.size() == 1 || holder.isEmailVerified())
+        .map(UserAccountDetailsDto::getId)
+        .findFirst();
 
-    if (currentEmailId != null && accountIds.contains(currentEmailId)) {
+    if (currentEmailId.isPresent()) {
       log.info("Found existing account {} for trainee {} matching current TIS email '{}'.",
-          currentEmailId, traineeId, currentEmail);
-      return currentEmailId;
+          currentEmailId.get(), traineeId, currentEmail);
+      return currentEmailId.get();
     }
+
+    log.info("No single existing account found for trainee {} matching current TIS email '{}'.",
+        traineeId, currentEmail);
 
     for (String accountId : accountIds) {
       Instant lastSignIn = getLastSuccessfulSignIn(accountId);
@@ -402,13 +411,16 @@ public class UserAccountService {
   }
 
   /**
-   * Get the last successful sign-in timestamp for a particular user.
+   * Get the last successful sign-in timestamp for a particular user. Rate limited requests are
+   * retried, up to a limit.
    *
    * @param username The username for the account.
    * @return The timestamp of the last successful sign-in, or null if no success found.
+   * @throws TooManyRequestsException If requests are still rate limited after retrying.
    */
   private Instant getLastSuccessfulSignIn(String username) {
     String paginationToken = null;
+    int retries = 0;
     boolean retry;
 
     do {
@@ -422,6 +434,7 @@ public class UserAccountService {
       try {
         AdminListUserAuthEventsResponse result = cognitoService.adminListUserAuthEvents(
             listAuthRequest);
+        retries = 0;
 
         Optional<Instant> lastSignIn = result.authEvents().stream()
             .filter(event -> event.eventType().equals(EventType.SIGN_IN))
@@ -435,6 +448,12 @@ public class UserAccountService {
           paginationToken = result.nextToken();
         }
       } catch (TooManyRequestsException tmre) {
+        if (++retries > MAX_RATE_LIMIT_RETRIES) {
+          log.warn("Cognito requests are still rate limited after {} retries, giving up.",
+              MAX_RATE_LIMIT_RETRIES);
+          throw tmre;
+        }
+
         // The first page has no token, so must be explicitly retried to avoid reporting no sign-in.
         retry = true;
         try {
@@ -458,14 +477,26 @@ public class UserAccountService {
    * @param username The username of the user.
    */
   public void deleteCognitoAccount(String username) {
+    UserAccountDetailsDto user = cognitoService.getUserDetails(username, false, true, false);
+    deleteCognitoAccount(username, user);
+  }
+
+  /**
+   * Delete the account for the given user, using already retrieved details for the metrics.
+   *
+   * @param username The username of the user.
+   * @param user     The details of the user.
+   */
+  private void deleteCognitoAccount(String username, UserAccountDetailsDto user) {
     log.info("Deleting the Cognito account for user '{}'.", username);
     AdminDeleteUserRequest request = AdminDeleteUserRequest.builder()
         .userPoolId(userPoolId)
         .username(username)
         .build();
 
-    UserAccountDetailsDto user = cognitoService.getUserDetails(username, false, true, false);
-    MfaType oldMfaType = MfaType.valueOf(user.getMfaStatus());
+    // The MFA type attribute is not set until the email is verified, e.g. unconfirmed sign-ups.
+    String mfaStatus = user.getMfaStatus();
+    MfaType oldMfaType = mfaStatus == null ? NO_MFA : MfaType.valueOf(mfaStatus);
     UserStatusType userStatusType = UserStatusType.valueOf(user.getUserStatus());
     metricsService.incrementDeleteAccountCounter(oldMfaType, userStatusType);
 

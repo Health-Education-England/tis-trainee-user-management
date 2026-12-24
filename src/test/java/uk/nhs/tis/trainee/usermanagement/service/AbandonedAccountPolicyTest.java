@@ -31,9 +31,11 @@ import static uk.nhs.tis.trainee.usermanagement.service.AbandonedAccountPolicy.C
 import java.time.Duration;
 import java.time.Instant;
 import java.util.function.Supplier;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import uk.nhs.tis.trainee.usermanagement.config.AbandonedAccountProperties;
 import uk.nhs.tis.trainee.usermanagement.dto.UserAccountDetailsDto;
 import uk.nhs.tis.trainee.usermanagement.service.AbandonedAccountPolicy.Classification;
@@ -42,11 +44,16 @@ class AbandonedAccountPolicyTest {
 
   private static final Supplier<Instant> NOT_CALLED = () -> fail("Sign-in history was requested.");
 
-  private final AbandonedAccountPolicy policy = new AbandonedAccountPolicy(
-      new AbandonedAccountProperties(Duration.ofDays(90), Duration.ofDays(7)));
+  private AbandonedAccountPolicy policy;
+
+  @BeforeEach
+  void setUp() {
+    policy = new AbandonedAccountPolicy(
+        new AbandonedAccountProperties(Duration.ofDays(90), Duration.ofDays(7)));
+  }
 
   @ParameterizedTest
-  @CsvSource({"true", "false"})
+  @ValueSource(booleans = {true, false})
   void shouldBeLinkedWhenAccountHasTraineeId(boolean emailVerified) {
     UserAccountDetailsDto account = UserAccountDetailsDto.builder()
         .traineeId("40")

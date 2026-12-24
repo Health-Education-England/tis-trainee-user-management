@@ -10,8 +10,8 @@ sentry:
 application:
   accounts:
     abandoned:
-      inactivity-period: P90D
-      grace-period: P7D
+      inactivity-period: ${ABANDONED_ACCOUNT_INACTIVITY_PERIOD:P90D}
+      grace-period: ${ABANDONED_ACCOUNT_GRACE_PERIOD:P7D}
   aws:
     cognito:
       user-pool-id: ${COGNITO_USER_POOL_ID}

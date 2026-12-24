@@ -1,6 +1,6 @@
 # Abandoned Cognito Accounts
 
-Status: **WI-1 to WI-3 implemented**, the rest is proposed. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
+Status: **WI-1 to WI-3 implemented** (WI-3 without the optional clean-up), the rest is proposed. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
 
 Related: [duplicate-cognito-emails.md](duplicate-cognito-emails.md). This document depends on its
 WI-1 (`emailVerified`) and WI-4 (`listUsersByEmail`, owner resolution).
@@ -84,20 +84,38 @@ Replace the single-account check with:
    help. Alerting replaces the DLQ for this case.
 
 Notes:
+- **Implemented decision, mixed holders:** every holder is classified before anything is deleted. If
+  any holder is a genuine conflict then no holder is deleted, even the abandoned ones, so the update
+  makes no changes at all.
+- **Implemented decision, inactivity period:** the inactivity period still applies on this path. An
+  unlinked, unverified account that signed in recently is treated as a genuine conflict.
+- **Implemented decision, sign-up in progress:** the grace period is not applied here, so an
+  in-progress sign-up holding the email can be deleted. The trainee keeps their real account, which
+  now has the new email.
+- Sign-in history requests that are rate limited are retried a limited number of times. If they
+  are still rate limited, the update fails and is retried as a whole, rather than treating the
+  account as never signed in.
+- Abandoned holders are deleted using the details already returned by `listUsersByEmail`, so they
+  are not looked up again (no extra `ListUsers` or `AdminGetUser` call).
 - `deleteCognitoAccount(sub)` relies on `AdminDeleteUser` accepting the sub as username. It already
   does this for de-duplication.
-- Use the read-only MFA lookup from duplicate-cognito-emails.md WI-5, so the delete doesn't write
-  to B first.
+- Nothing is written to B before it is deleted. Deletes by username use the read-only MFA lookup
+  from duplicate-cognito-emails.md WI-5, and abandoned holders are not looked up at all.
 - MongoDB and downstream services are updated through the normal events: `AdminDeleteUser` for B
   (soft delete in PR 2) and `AdminUpdateUserAttributes` for the target. With PR 1 these can arrive
   in either order safely.
 
 ### WI-3: De-duplication
 
-- `identifyMainAccount`: resolve the current email with the owner rule (duplicate-cognito-emails.md
-  WI-4) instead of the first match. Abandoned holders of the current email are never in
-  `accountIds`, because they have no tisId, so they no longer get in the way (P3).
-- Optional: also delete abandoned holders of the current email, using the WI-2 step 3 logic.
+- `identifyMainAccount`: find the current email's holders with `listUsersByEmail` and keep only the
+  duplicates in `accountIds`. Abandoned holders of the current email are never in `accountIds`,
+  because they have no tisId, so they no longer get in the way (P3). **Implemented.**
+  - One duplicate holds the email: it is the main account.
+  - Several duplicates hold it: the verified one is the main account. If none is verified, the
+    main account is uncertain and nothing is deleted.
+  - This avoids the `AdminGetUser` fallback (MAU) that `getUserDetails(email)` could trigger.
+- Optional, **not implemented**: also delete abandoned holders of the current email, using the WI-2
+  step 3 logic.
 
 ### WI-4: Trainee Support deletion by sub
 
@@ -192,10 +210,12 @@ Version bumps follow CLAUDE.md: new behaviour gives a minor bump, fix-only PRs a
 
 ## 9. Open Questions
 
-- Thresholds: are `P90D` inactivity and `P7D` grace right? Should conflict deletion ignore the
-  inactivity period too, given the account has no tisId and is unverified?
+- Thresholds: are `P90D` inactivity and `P7D` grace right? They can be overridden with the
+  `ABANDONED_ACCOUNT_INACTIVITY_PERIOD` and `ABANDONED_ACCOUNT_GRACE_PERIOD` environment variables.
+  Should conflict deletion ignore the inactivity period too, given the account has no tisId and is
+  unverified? Currently it does not (see WI-2 notes).
 - Is deleting an in-progress sign-up during a contact details update acceptable? The trainee keeps
-  their real account, which now has the new email.
+  their real account, which now has the new email. Currently it is deleted (see WI-2 notes).
 - Audit: does Trainee Support need to see `ABANDONED_ACCOUNT_DELETED` events in the admin UI?
 - Cognito quotas for `AdminDeleteUser` and `AdminListUserAuthEvents` at bulk clean-up volume.
 
