@@ -27,7 +27,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_ABANDONED_DELETE;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_ACCOUNT_DELETE;
+import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_EMAIL_CONFLICT;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_MFA_RESET;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_RESYNC;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.TAG_MFA;
@@ -73,6 +75,14 @@ class MetricsServiceTest {
     Counter counterResync = new CumulativeCounter(idResync);
     when(meterRegistry.counter(METRIC_RESYNC)).thenReturn(counterResync);
 
+    Meter.Id idAbandoned = new Meter.Id("abandoned", Tags.empty(), null, null, Meter.Type.COUNTER);
+    when(meterRegistry.counter(METRIC_NAME_ABANDONED_DELETE)).thenReturn(
+        new CumulativeCounter(idAbandoned));
+
+    Meter.Id idConflict = new Meter.Id("conflict", Tags.empty(), null, null, Meter.Type.COUNTER);
+    when(meterRegistry.counter(METRIC_NAME_EMAIL_CONFLICT)).thenReturn(
+        new CumulativeCounter(idConflict));
+
     service = new MetricsService(meterRegistry);
   }
 
@@ -98,6 +108,20 @@ class MetricsServiceTest {
     double expected = before + 1;
 
     assertThat("Unexpected Account delete counter.", after, is(expected));
+  }
+
+  @Test
+  void shouldIncrementAbandonedDeleteCounter() {
+    service.incrementAbandonedDeleteCounter();
+
+    assertThat("Unexpected counter.", service.abandonedDeleteCounter.count(), is(1.0));
+  }
+
+  @Test
+  void shouldIncrementEmailConflictCounter() {
+    service.incrementEmailConflictCounter();
+
+    assertThat("Unexpected counter.", service.emailConflictCounter.count(), is(1.0));
   }
 
   @Test

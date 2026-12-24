@@ -26,6 +26,10 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testcontainers.containers.localstack.LocalStackContainer.Service.SQS;
 
@@ -33,6 +37,7 @@ import io.awspring.cloud.sns.core.SnsTemplate;
 import io.awspring.cloud.sqs.operations.SqsTemplate;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -51,13 +56,15 @@ import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
-import software.amazon.awssdk.services.cognitoidentityprovider.model.UserNotFoundException;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.AdminListUserAuthEventsResponse;
 import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
 import uk.nhs.tis.trainee.usermanagement.dto.UserAccountDetailsDto;
 import uk.nhs.tis.trainee.usermanagement.model.AccountDetails;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent.AccountEventDetail;
+import uk.nhs.tis.trainee.usermanagement.model.AccountEvent.EmailHolderDetail;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent.EmailUpdatedDetail;
+import uk.nhs.tis.trainee.usermanagement.model.AccountEventType;
 import uk.nhs.tis.trainee.usermanagement.service.CognitoService;
 
 @SpringBootTest
@@ -114,6 +121,7 @@ class ContactDetailsListenerIntegrationTest {
   @AfterEach
   void cleanUp() {
     mongoTemplate.findAllAndRemove(new Query(), AccountEvent.class);
+    mongoTemplate.findAllAndRemove(new Query(), AccountDetails.class);
   }
 
   @Test
@@ -131,7 +139,7 @@ class ContactDetailsListenerIntegrationTest {
         .build();
 
     when(cognitoService.getUserDetails(USER_ID)).thenReturn(oldDetails);
-    when(cognitoService.getUserDetails(USER_EMAIL_NEW)).thenThrow(UserNotFoundException.class);
+    when(cognitoService.listUsersByEmail(USER_EMAIL_NEW)).thenReturn(List.of());
 
     String message = """
         {
@@ -164,6 +172,81 @@ class ContactDetailsListenerIntegrationTest {
           EmailUpdatedDetail emailUpdatedDetail = (EmailUpdatedDetail) eventDetail;
           assertThat("Unexpected old email.", emailUpdatedDetail.before(), is(USER_EMAIL_OLD));
           assertThat("Unexpected new email.", emailUpdatedDetail.after(), is(USER_EMAIL_NEW));
+        });
+  }
+
+  @Test
+  void shouldDeleteAbandonedEmailHolderWhenContactDetailsUpdated() {
+    when(cognitoService.getUserDetails("abandonedId", false, true, false)).thenReturn(
+        UserAccountDetailsDto.builder().mfaStatus("NO_MFA").userStatus("UNCONFIRMED").build());
+    when(cognitoService.adminListUserAuthEvents(any())).thenReturn(
+        AdminListUserAuthEventsResponse.builder().build());
+
+    sendUpdateWithEmailHolder(UserAccountDetailsDto.builder().id("abandonedId").build());
+
+    awaitEvent(AccountEventType.ABANDONED_ACCOUNT_DELETED, "abandonedId");
+    await().atMost(Duration.ofSeconds(10)).untilAsserted(
+        () -> verify(cognitoService).updateAttributes(eq(USER_ID), any()));
+    verify(cognitoService).adminDeleteUser(any());
+  }
+
+  @Test
+  void shouldRecordConflictWhenEmailHolderIsLinked() {
+    sendUpdateWithEmailHolder(
+        UserAccountDetailsDto.builder().id("linkedId").traineeId("otherTrainee").build());
+
+    awaitEvent(AccountEventType.EMAIL_UPDATE_CONFLICT, "linkedId");
+    verify(cognitoService, never()).adminDeleteUser(any());
+    verify(cognitoService, never()).updateAttributes(any(), any());
+  }
+
+  /**
+   * Send a contact details update, where the new email is held by another account.
+   *
+   * @param holder The other account.
+   */
+  private void sendUpdateWithEmailHolder(UserAccountDetailsDto holder) {
+    mongoTemplate.save(AccountDetails.builder()
+        .sub(USER_ID)
+        .traineeId(TRAINEE_ID)
+        .email(USER_EMAIL_OLD)
+        .build());
+
+    when(cognitoService.getUserDetails(USER_ID)).thenReturn(UserAccountDetailsDto.builder()
+        .id(USER_ID)
+        .traineeId(TRAINEE_ID)
+        .email(USER_EMAIL_OLD)
+        .build());
+    when(cognitoService.listUsersByEmail(USER_EMAIL_NEW)).thenReturn(List.of(holder));
+
+    sqsTemplate.send(CONTACT_DETAILS_QUEUE, """
+        {
+          "record": {
+            "data": {
+              "id": "%s",
+              "email": "%s"
+            }
+          }
+        }
+        """.formatted(TRAINEE_ID, USER_EMAIL_NEW));
+  }
+
+  /**
+   * Wait for an event to be stored with details of the other account.
+   *
+   * @param type     The expected event type.
+   * @param holderId The expected ID of the other account.
+   */
+  private void awaitEvent(AccountEventType type, String holderId) {
+    Query query = Query.query(Criteria.where("userId").is(USER_ID).and("type").is(type));
+
+    await()
+        .atMost(Duration.ofSeconds(10))
+        .untilAsserted(() -> {
+          AccountEvent found = mongoTemplate.findOne(query, AccountEvent.class);
+          assertThat("No account event found.", found, notNullValue());
+          assertThat("Unexpected event detail.", found.detail(),
+              is(new EmailHolderDetail(holderId, USER_EMAIL_NEW)));
         });
   }
 }

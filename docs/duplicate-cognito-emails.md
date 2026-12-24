@@ -1,6 +1,6 @@
 # Duplicate Cognito Email Addresses
 
-Status: **Proposed**. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
+Status: **WI-4, WI-5 and the DTO part of WI-1 implemented**, the rest is proposed. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
 
 Related: [abandoned-accounts.md](abandoned-accounts.md), which covers deleting the unused accounts
 that cause most duplicates.

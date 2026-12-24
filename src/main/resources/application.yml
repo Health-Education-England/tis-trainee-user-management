@@ -8,6 +8,10 @@ sentry:
   environment: ${application.environment}
 
 application:
+  accounts:
+    abandoned:
+      inactivity-period: P90D
+      grace-period: P7D
   aws:
     cognito:
       user-pool-id: ${COGNITO_USER_POOL_ID}

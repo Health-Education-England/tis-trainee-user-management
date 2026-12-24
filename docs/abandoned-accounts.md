@@ -1,6 +1,6 @@
 # Abandoned Cognito Accounts
 
-Status: **Proposed**. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
+Status: **WI-1 to WI-3 implemented**, the rest is proposed. This is the reference for follow-up PRs after PR 1 (`fix/displacedAccountEmail`).
 
 Related: [duplicate-cognito-emails.md](duplicate-cognito-emails.md). This document depends on its
 WI-1 (`emailVerified`) and WI-4 (`listUsersByEmail`, owner resolution).

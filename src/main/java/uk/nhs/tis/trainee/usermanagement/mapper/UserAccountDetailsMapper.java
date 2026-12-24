@@ -47,6 +47,7 @@ public interface UserAccountDetailsMapper {
    */
   @Mapping(target = "id", expression = "java(getId(user.attributes()))")
   @Mapping(target = "email", expression = "java(getEmail(user.attributes()))")
+  @Mapping(target = "emailVerified", expression = "java(isEmailVerified(user.attributes()))")
   @Mapping(target = "forenames", expression = "java(getForenames(user.attributes()))")
   @Mapping(target = "surname", expression = "java(getSurname(user.attributes()))")
   @Mapping(target = "mfaStatus", expression = "java(getCustomMfaType(user.attributes()))")
@@ -65,6 +66,7 @@ public interface UserAccountDetailsMapper {
    */
   @Mapping(target = "id", expression = "java(getId(result.userAttributes()))")
   @Mapping(target = "email", expression = "java(getEmail(result.userAttributes()))")
+  @Mapping(target = "emailVerified", expression = "java(isEmailVerified(result.userAttributes()))")
   @Mapping(target = "forenames", expression = "java(getForenames(result.userAttributes()))")
   @Mapping(target = "surname", expression = "java(getSurname(result.userAttributes()))")
   @Mapping(target = "mfaStatus",
@@ -94,6 +96,16 @@ public interface UserAccountDetailsMapper {
    */
   default String getEmail(List<AttributeType> attributes) {
     return getAttribute("email", attributes);
+  }
+
+  /**
+   * Get whether the email is verified from the user attributes.
+   *
+   * @param attributes The attribute list.
+   * @return Whether the email is verified, false if not found in the list.
+   */
+  default boolean isEmailVerified(List<AttributeType> attributes) {
+    return Boolean.parseBoolean(getAttribute("email_verified", attributes));
   }
 
   /**

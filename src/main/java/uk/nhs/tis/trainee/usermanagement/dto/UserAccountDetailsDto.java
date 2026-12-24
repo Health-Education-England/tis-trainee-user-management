@@ -37,6 +37,7 @@ public class UserAccountDetailsDto {
   String id;
   @JsonProperty("username")
   String email;
+  boolean emailVerified;
   String forenames;
   String surname;
   String mfaStatus;

@@ -39,6 +39,8 @@ public class MetricsService {
 
   protected static final String METRIC_NAME_MFA_RESET = "account.mfa.reset";
   protected static final String METRIC_NAME_ACCOUNT_DELETE = "account.delete";
+  protected static final String METRIC_NAME_ABANDONED_DELETE = "account.abandoned.delete";
+  protected static final String METRIC_NAME_EMAIL_CONFLICT = "account.email.conflict";
   protected static final String METRIC_RESYNC = "data.resync";
 
   protected static final String TAG_MFA = "MfaType";
@@ -46,6 +48,8 @@ public class MetricsService {
 
   protected final Map<MfaType, Map<UserStatusType, Counter>> deleteAccountCounters;
   protected final Map<MfaType, Counter> resetMfaCounters;
+  protected final Counter abandonedDeleteCounter;
+  protected final Counter emailConflictCounter;
   protected final Counter resyncCounter;
 
   /**
@@ -70,6 +74,8 @@ public class MetricsService {
           TAG_MFA, mfaType.name()));
     }
 
+    abandonedDeleteCounter = meterRegistry.counter(METRIC_NAME_ABANDONED_DELETE);
+    emailConflictCounter = meterRegistry.counter(METRIC_NAME_EMAIL_CONFLICT);
     resyncCounter = meterRegistry.counter(METRIC_RESYNC);
   }
 
@@ -90,6 +96,20 @@ public class MetricsService {
    */
   public void incrementDeleteAccountCounter(MfaType mfaType, UserStatusType userStatusType) {
     deleteAccountCounters.get(mfaType).get(userStatusType).increment();
+  }
+
+  /**
+   * Increment the Abandoned Account Delete counter.
+   */
+  public void incrementAbandonedDeleteCounter() {
+    this.abandonedDeleteCounter.increment();
+  }
+
+  /**
+   * Increment the Email Conflict counter.
+   */
+  public void incrementEmailConflictCounter() {
+    this.emailConflictCounter.increment();
   }
 
   /**
