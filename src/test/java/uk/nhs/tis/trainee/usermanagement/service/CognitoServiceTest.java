@@ -40,6 +40,7 @@ import static uk.nhs.tis.trainee.usermanagement.enumeration.MfaType.SMS_MFA;
 import static uk.nhs.tis.trainee.usermanagement.enumeration.MfaType.SOFTWARE_TOKEN_MFA;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.services.cognitoidentityprovider.CognitoIdentityProviderClient;
@@ -535,6 +537,108 @@ class CognitoServiceTest {
       service.getUserDetails(USER_ID, false, false);
 
       verify(cognitoClient, never()).adminGetUser((AdminGetUserRequest) any());
+    }
+
+    @Test
+    void shouldNotModifyUserWhenBackfillMfaTypeFalse() {
+      when(cognitoClient.listUsers((ListUsersRequest) any())).thenReturn(ListUsersResponse.builder()
+          .users(UserType.builder().attributes(List.of()).build())
+          .build()
+      );
+      when(cognitoClient.adminGetUser((AdminGetUserRequest) any())).thenReturn(
+          AdminGetUserResponse.builder().build());
+
+      UserAccountDetailsDto userDetails = service.getUserDetails(USER_ID, false, true, false);
+
+      assertThat("Unexpected MFA type.", userDetails.getMfaStatus(), is(NO_MFA.toString()));
+      verify(cognitoClient, never()).adminUpdateUserAttributes(
+          (AdminUpdateUserAttributesRequest) any());
+    }
+  }
+
+  @Nested
+  class EmailHolders {
+
+    @Test
+    void shouldGetVerifiedUserWhenEmailHasMultipleHolders() {
+      assertOwner(
+          holder("other", false, "40", CREATED.plusSeconds(1)),
+          holder("owner", true, null, CREATED));
+    }
+
+    @Test
+    void shouldGetLinkedUserWhenNoHolderIsVerified() {
+      assertOwner(
+          holder("other", false, null, CREATED.plusSeconds(1)),
+          holder("owner", false, "40", CREATED));
+    }
+
+    @Test
+    void shouldGetLastModifiedUserWhenNoHolderIsVerifiedOrLinked() {
+      assertOwner(
+          holder("other", false, null, CREATED),
+          holder("owner", false, null, CREATED.plusSeconds(1)));
+    }
+
+    @Test
+    void shouldGetSameUserRegardlessOfOrderWhenHoldersOtherwiseEqual() {
+      assertOwner(
+          holder("sub-1", false, null, CREATED),
+          holder("sub-2", false, null, CREATED));
+    }
+
+    @Test
+    void shouldListAllPagesOfUsersByEmail() {
+      ArgumentCaptor<ListUsersRequest> requestCaptor = ArgumentCaptor.captor();
+      when(cognitoClient.listUsers(requestCaptor.capture()))
+          .thenReturn(ListUsersResponse.builder()
+              .users(holder("one", true, null, CREATED)).paginationToken("page2").build())
+          .thenReturn(ListUsersResponse.builder()
+              .users(holder("two", false, "40", CREATED)).build());
+
+      List<UserAccountDetailsDto> users = service.listUsersByEmail(EMAIL);
+
+      assertThat("Unexpected user count.", users, hasSize(2));
+      assertThat("Unexpected ID.", users.get(0).getId(), is("one"));
+      assertThat("Unexpected verified flag.", users.get(0).isEmailVerified(), is(true));
+      assertThat("Unexpected ID.", users.get(1).getId(), is("two"));
+      assertThat("Unexpected verified flag.", users.get(1).isEmailVerified(), is(false));
+
+      ListUsersRequest request = requestCaptor.getAllValues().get(1);
+      assertThat("Unexpected filter.", request.filter(), is("email=\"" + EMAIL + "\""));
+      assertThat("Unexpected pagination token.", request.paginationToken(), is("page2"));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", " "})
+    void shouldRejectListingUsersByMissingEmail(String email) {
+      assertThrows(IllegalArgumentException.class, () -> service.listUsersByEmail(email));
+    }
+
+    /**
+     * Assert that the owner is returned regardless of the order of the holders.
+     */
+    private void assertOwner(UserType other, UserType owner) {
+      when(cognitoClient.listUsers((ListUsersRequest) any()))
+          .thenReturn(ListUsersResponse.builder().users(other, owner).build())
+          .thenReturn(ListUsersResponse.builder().users(owner, other).build());
+
+      assertThat("Unexpected user.", service.getUser(EMAIL), is(owner));
+      assertThat("Unexpected user.", service.getUser(EMAIL), is(owner));
+    }
+
+    private UserType holder(String sub, boolean verified, String traineeId, Instant modified) {
+      List<AttributeType> attributes = new ArrayList<>(List.of(
+          AttributeType.builder().name(ATTRIBUTE_SUB).value(sub).build(),
+          AttributeType.builder().name(ATTRIBUTE_EMAIL).value(EMAIL).build(),
+          AttributeType.builder().name("email_verified").value(String.valueOf(verified)).build()));
+
+      if (traineeId != null) {
+        attributes.add(AttributeType.builder().name(ATTRIBUTE_TRAINEE_ID).value(traineeId).build());
+      }
+
+      return UserType.builder().attributes(attributes).userLastModifiedDate(modified).build();
     }
   }
 

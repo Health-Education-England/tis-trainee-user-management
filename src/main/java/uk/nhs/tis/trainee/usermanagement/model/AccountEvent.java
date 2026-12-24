@@ -77,4 +77,14 @@ public record AccountEvent(
   public record EmailUpdatedDetail(String before, String after) implements AccountEventDetail {
 
   }
+
+  /**
+   * Details of another account which held the email address being assigned to the user.
+   *
+   * @param userId The ID of the other user account.
+   * @param email  The email address held by the other account.
+   */
+  public record EmailHolderDetail(String userId, String email) implements AccountEventDetail {
+
+  }
 }

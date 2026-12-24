@@ -27,13 +27,16 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static uk.nhs.tis.trainee.usermanagement.model.AccountEventType.ABANDONED_ACCOUNT_DELETED;
 import static uk.nhs.tis.trainee.usermanagement.model.AccountEventType.EMAIL_UPDATED;
+import static uk.nhs.tis.trainee.usermanagement.model.AccountEventType.EMAIL_UPDATE_CONFLICT;
 
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent;
+import uk.nhs.tis.trainee.usermanagement.model.AccountEvent.EmailHolderDetail;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent.EmailUpdatedDetail;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountEventRepository;
 
@@ -75,4 +78,27 @@ class AuditServiceTest {
     assertThat("Unexpected new email.", eventDetail.after(), is("new.trainee@example.com"));
   }
 
+  @Test
+  void shouldCreateAbandonedAccountDeletedAuditEvent() {
+    service.abandonedAccountDeleted(USER_ID, TRAINEE_ID, "deletedId", EMAIL);
+
+    verify(repository).insert(AccountEvent.builder()
+        .userId(USER_ID)
+        .traineeId(TRAINEE_ID)
+        .type(ABANDONED_ACCOUNT_DELETED)
+        .detail(new EmailHolderDetail("deletedId", EMAIL))
+        .build());
+  }
+
+  @Test
+  void shouldCreateEmailUpdateConflictAuditEvent() {
+    service.emailUpdateConflicted(USER_ID, TRAINEE_ID, "conflictingId", EMAIL);
+
+    verify(repository).insert(AccountEvent.builder()
+        .userId(USER_ID)
+        .traineeId(TRAINEE_ID)
+        .type(EMAIL_UPDATE_CONFLICT)
+        .detail(new EmailHolderDetail("conflictingId", EMAIL))
+        .build());
+  }
 }

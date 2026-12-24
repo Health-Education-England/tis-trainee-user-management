@@ -25,6 +25,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.EnumMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import software.amazon.awssdk.services.cognitoidentityprovider.model.UserStatusType;
@@ -39,6 +40,10 @@ public class MetricsService {
 
   protected static final String METRIC_NAME_MFA_RESET = "account.mfa.reset";
   protected static final String METRIC_NAME_ACCOUNT_DELETE = "account.delete";
+  protected static final String METRIC_NAME_ABANDONED_DELETE = "account.abandoned.delete";
+  protected static final String METRIC_NAME_EMAIL_CONFLICT = "account.email.conflict";
+  protected static final String METRIC_NAME_EMAIL_DUPLICATES = "account.email.duplicates";
+  protected static final String METRIC_NAME_EMAIL_WITHHELD = "account.email.withheld";
   protected static final String METRIC_RESYNC = "data.resync";
 
   protected static final String TAG_MFA = "MfaType";
@@ -46,6 +51,10 @@ public class MetricsService {
 
   protected final Map<MfaType, Map<UserStatusType, Counter>> deleteAccountCounters;
   protected final Map<MfaType, Counter> resetMfaCounters;
+  protected final Counter abandonedDeleteCounter;
+  protected final Counter emailConflictCounter;
+  protected final AtomicInteger duplicateEmails;
+  protected final Counter emailWithheldCounter;
   protected final Counter resyncCounter;
 
   /**
@@ -70,6 +79,11 @@ public class MetricsService {
           TAG_MFA, mfaType.name()));
     }
 
+    abandonedDeleteCounter = meterRegistry.counter(METRIC_NAME_ABANDONED_DELETE);
+    emailConflictCounter = meterRegistry.counter(METRIC_NAME_EMAIL_CONFLICT);
+    duplicateEmails = new AtomicInteger();
+    meterRegistry.gauge(METRIC_NAME_EMAIL_DUPLICATES, duplicateEmails);
+    emailWithheldCounter = meterRegistry.counter(METRIC_NAME_EMAIL_WITHHELD);
     resyncCounter = meterRegistry.counter(METRIC_RESYNC);
   }
 
@@ -90,6 +104,37 @@ public class MetricsService {
    */
   public void incrementDeleteAccountCounter(MfaType mfaType, UserStatusType userStatusType) {
     deleteAccountCounters.get(mfaType).get(userStatusType).increment();
+  }
+
+  /**
+   * Increment the Abandoned Account Delete counter.
+   */
+  public void incrementAbandonedDeleteCounter() {
+    this.abandonedDeleteCounter.increment();
+  }
+
+  /**
+   * Increment the Email Conflict counter.
+   */
+  public void incrementEmailConflictCounter() {
+    this.emailConflictCounter.increment();
+  }
+
+  /**
+   * Set the number of emails held by multiple accounts.
+   *
+   * @param count The number of emails.
+   */
+  public void setDuplicateEmails(int count) {
+    this.duplicateEmails.set(count);
+  }
+
+  /**
+   * Increment the counter of accounts stored without the email they hold, as another account owns
+   * it.
+   */
+  public void incrementEmailWithheldCounter() {
+    this.emailWithheldCounter.increment();
   }
 
   /**

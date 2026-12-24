@@ -25,6 +25,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testcontainers.containers.localstack.LocalStackContainer.Service.SQS;
@@ -34,6 +35,7 @@ import java.time.Instant;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
@@ -52,6 +54,8 @@ import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.AttributeType;
+import software.amazon.awssdk.services.cognitoidentityprovider.model.UserType;
 import uk.nhs.tis.trainee.usermanagement.DockerImageNames;
 import uk.nhs.tis.trainee.usermanagement.dto.CognitoEventDto;
 import uk.nhs.tis.trainee.usermanagement.dto.CognitoEventDto.AdditionalEventData;
@@ -139,6 +143,7 @@ class CognitoEventListenerIntegrationTest {
         UserAccountDetailsDto.builder()
             .id(SUB)
             .email(EMAIL)
+            .emailVerified(true)
             .traineeId(TRAINEE_ID)
             .build());
 
@@ -156,6 +161,33 @@ class CognitoEventListenerIntegrationTest {
         OTHER_TRAINEE_ID, "Other", "Trainee");
     inOrder.verify(eventPublishService).publishAccountUpdateEvent(account.id(), SUB, EMAIL,
         TRAINEE_ID, null, null);
+    verifyNoMoreInteractions(eventPublishService);
+  }
+
+  @Test
+  void shouldNotDisplaceEmailOwnerWhenUpdateEventForUnverifiedHolder() {
+    final AccountDetails owner = mongoTemplate.insert(AccountDetails.builder()
+        .sub(OTHER_SUB)
+        .email(EMAIL)
+        .traineeId(OTHER_TRAINEE_ID)
+        .build());
+
+    when(cognitoService.getUserDetails(SUB, false, false)).thenReturn(
+        UserAccountDetailsDto.builder().id(SUB).email(EMAIL).build());
+    when(cognitoService.getUser(EMAIL)).thenReturn(UserType.builder()
+        .attributes(AttributeType.builder().name("sub").value(OTHER_SUB).build())
+        .build());
+
+    cognitoEventListener.handleCognitoEvent(buildEvent("AdminUpdateUserAttributes"));
+
+    AccountDetails foundOwner = mongoTemplate.findById(owner.id(), AccountDetails.class);
+    assertThat("Unexpected owner email.", foundOwner.email(), is(EMAIL));
+    AccountDetails foundAccount = mongoTemplate.findOne(
+        Query.query(Criteria.where("sub").is(SUB)), AccountDetails.class);
+    assertThat("Unexpected account email.", foundAccount.email(), nullValue());
+
+    verify(eventPublishService).publishAccountUpdateEvent(foundAccount.id(), SUB, null, null, null,
+        null);
     verifyNoMoreInteractions(eventPublishService);
   }
 

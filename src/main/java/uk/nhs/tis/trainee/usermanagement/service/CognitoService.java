@@ -21,6 +21,8 @@
 
 package uk.nhs.tis.trainee.usermanagement.service;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
@@ -118,6 +120,23 @@ public class CognitoService {
    */
   public UserAccountDetailsDto getUserDetails(String username, boolean requireGroups,
       boolean requireMfaType) throws UserNotFoundException {
+    return getUserDetails(username, requireGroups, requireMfaType, true);
+  }
+
+  /**
+   * As {@link #getUserDetails(String, boolean, boolean)}, with control over whether the fallback
+   * writes the found MFA Type back to the user.
+   *
+   * @param username        The username of the user to retrieve.
+   * @param requireGroups   Whether groups are required.
+   * @param requireMfaType  Whether MFA Type is required.
+   * @param backfillMfaType Whether to populate the user's MFA Type attribute when the fallback is
+   *                        used. If false, the user will not be modified.
+   * @return The user account details.
+   * @throws UserNotFoundException If the user was not found.
+   */
+  public UserAccountDetailsDto getUserDetails(String username, boolean requireGroups,
+      boolean requireMfaType, boolean backfillMfaType) throws UserNotFoundException {
     log.info("Getting user details for username {}.", username);
     UserType user = getUser(username);
     List<String> groups = requireGroups ? getUserGroups(username) : List.of();
@@ -135,19 +154,40 @@ public class CognitoService {
       log.info("MFA details not available via attributes, calling AdminGetUser endpoint.");
       AdminGetUserResponse response = getUserFallback(username);
 
-      // Populate the custom:mfaType attribute for easier retrieval next time.
-      MfaType defaultMfaType = MfaType.fromAdminGetUserResult(response);
+      if (backfillMfaType) {
+        // Populate the custom:mfaType attribute for easier retrieval next time.
+        MfaType defaultMfaType = MfaType.fromAdminGetUserResult(response);
 
-      updateAttributes(username, List.of(
-          AttributeType.builder().name(ATTRIBUTE_MFA_TYPE).value(defaultMfaType.toString()).build()
-      ));
+        updateAttributes(username, List.of(AttributeType.builder()
+            .name(ATTRIBUTE_MFA_TYPE).value(defaultMfaType.toString())
+            .build()));
+      }
 
       return mapper.toDto(response, groups);
     }
   }
 
   /**
-   * Get a {@link UserType} for the given username.
+   * Get the details of all users holding the given email, whether verified or not. Groups are not
+   * populated and the MFA status is only available if set as an attribute.
+   *
+   * @param email The email to search for.
+   * @return The users holding the email, empty if there are none.
+   */
+  public List<UserAccountDetailsDto> listUsersByEmail(String email) {
+    if (email == null || email.isBlank()) {
+      throw new IllegalArgumentException("An email is required to list users by email.");
+    }
+
+    return findUsers(ATTRIBUTE_EMAIL, email).stream()
+        .map(user -> mapper.toDto(user, List.of()))
+        .toList();
+  }
+
+  /**
+   * Get a {@link UserType} for the given username. If multiple users hold the same email then the
+   * owner is returned, which is the verified holder, else the holder linked to a trainee, else the
+   * most recently modified holder.
    *
    * @param username The username to search for, should be an email or sub.
    * @return The user matching the username.
@@ -155,13 +195,7 @@ public class CognitoService {
    */
   public UserType getUser(String username) {
     String attribute = username.contains("@") ? ATTRIBUTE_EMAIL : ATTRIBUTE_SUB;
-    ListUsersRequest request = ListUsersRequest.builder()
-        .userPoolId(userPoolId)
-        .filter(String.format("%s=\"%s\"", attribute, username))
-        .build();
-
-    ListUsersResponse response = cognitoClient.listUsers(request);
-    List<UserType> users = response.users();
+    List<UserType> users = findUsers(attribute, username);
 
     if (users.isEmpty()) {
       String message = String.format("User not found in user pool '%s' with the username '%s'.",
@@ -169,7 +203,38 @@ public class CognitoService {
       throw UserNotFoundException.builder().message(message).build();
     }
 
-    return users.get(0);
+    if (users.size() > 1) {
+      log.warn("Multiple users found with the username '{}': {}.", username,
+          users.stream().map(user -> mapper.getId(user.attributes())).toList());
+    }
+
+    return users.stream()
+        .max(Comparator.comparing(EmailHolder::from, EmailHolder.OWNERSHIP))
+        .orElseThrow();
+  }
+
+  /**
+   * Find all users where the attribute has the given value.
+   *
+   * @param attribute The attribute to filter by.
+   * @param value     The value to match.
+   * @return The matching users.
+   */
+  private List<UserType> findUsers(String attribute, String value) {
+    List<UserType> users = new ArrayList<>();
+    String paginationToken = null;
+
+    do {
+      ListUsersResponse response = cognitoClient.listUsers(ListUsersRequest.builder()
+          .userPoolId(userPoolId)
+          .filter(String.format("%s=\"%s\"", attribute, value))
+          .paginationToken(paginationToken)
+          .build());
+      users.addAll(response.users());
+      paginationToken = response.paginationToken();
+    } while (paginationToken != null);
+
+    return users;
   }
 
   /**

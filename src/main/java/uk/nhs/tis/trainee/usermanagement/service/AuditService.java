@@ -21,11 +21,14 @@
 
 package uk.nhs.tis.trainee.usermanagement.service;
 
+import static uk.nhs.tis.trainee.usermanagement.model.AccountEventType.ABANDONED_ACCOUNT_DELETED;
 import static uk.nhs.tis.trainee.usermanagement.model.AccountEventType.EMAIL_UPDATED;
+import static uk.nhs.tis.trainee.usermanagement.model.AccountEventType.EMAIL_UPDATE_CONFLICT;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent;
+import uk.nhs.tis.trainee.usermanagement.model.AccountEvent.EmailHolderDetail;
 import uk.nhs.tis.trainee.usermanagement.model.AccountEvent.EmailUpdatedDetail;
 import uk.nhs.tis.trainee.usermanagement.repository.AccountEventRepository;
 
@@ -61,5 +64,45 @@ public class AuditService {
         .detail(emailUpdatedDetail)
         .build();
     repository.insert(event);
+  }
+
+  /**
+   * Records the deletion of an abandoned account which held a user's new email.
+   *
+   * @param userId        The ID of the user whose email is being updated.
+   * @param traineeId     The ID of the trainee associated with the user account.
+   * @param deletedUserId The ID of the deleted abandoned account.
+   * @param email         The email address held by the deleted account.
+   */
+  public void abandonedAccountDeleted(String userId, String traineeId, String deletedUserId,
+      String email) {
+    log.debug("Recording deletion of abandoned account {} for user {} with trainee ID {}.",
+        deletedUserId, userId, traineeId);
+    repository.insert(AccountEvent.builder()
+        .userId(userId)
+        .traineeId(traineeId)
+        .type(ABANDONED_ACCOUNT_DELETED)
+        .detail(new EmailHolderDetail(deletedUserId, email))
+        .build());
+  }
+
+  /**
+   * Records an email update which was not applied because another account holds the email.
+   *
+   * @param userId            The ID of the user whose email could not be updated.
+   * @param traineeId         The ID of the trainee associated with the user account.
+   * @param conflictingUserId The ID of the account holding the email.
+   * @param email             The email address held by the conflicting account.
+   */
+  public void emailUpdateConflicted(String userId, String traineeId, String conflictingUserId,
+      String email) {
+    log.debug("Recording email update conflict with account {} for user {} with trainee ID {}.",
+        conflictingUserId, userId, traineeId);
+    repository.insert(AccountEvent.builder()
+        .userId(userId)
+        .traineeId(traineeId)
+        .type(EMAIL_UPDATE_CONFLICT)
+        .detail(new EmailHolderDetail(conflictingUserId, email))
+        .build());
   }
 }

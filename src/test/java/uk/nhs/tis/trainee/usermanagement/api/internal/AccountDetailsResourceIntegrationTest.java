@@ -24,6 +24,7 @@ package uk.nhs.tis.trainee.usermanagement.api.internal;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -42,6 +43,8 @@ import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -236,6 +239,44 @@ class AccountDetailsResourceIntegrationTest {
         .publishAccountUpdateEvent(eq(orphanAccount.id()), any(), any(), any(), any(), any());
     verify(eventPublishService, times(3))
         .publishAccountUpdateEvent(any(), any(), any(), any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+  void shouldOnlyStoreEmailForOwnerWhenReconcilingDuplicates(boolean samePage, boolean ownerFirst)
+      throws Exception {
+    UserType owner = UserType.builder()
+        .attributes(
+            AttributeType.builder().name("sub").value(EXISTING_SUB).build(),
+            AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
+            AttributeType.builder().name("email_verified").value("true").build())
+        .build();
+    UserType other = UserType.builder()
+        .attributes(
+            AttributeType.builder().name("sub").value(NEW_SUB).build(),
+            AttributeType.builder().name("email").value(EXISTING_EMAIL).build(),
+            AttributeType.builder().name("email_verified").value("false").build())
+        .build();
+    UserType first = ownerFirst ? owner : other;
+    UserType second = ownerFirst ? other : owner;
+
+    if (samePage) {
+      when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenReturn(
+          ListUsersResponse.builder().users(first, second).build());
+    } else {
+      when(cognitoClient.listUsers(any(ListUsersRequest.class))).thenReturn(
+          ListUsersResponse.builder().users(first).paginationToken("tokenforpage2").build(),
+          ListUsersResponse.builder().users(second).build());
+    }
+
+    mockMvc.perform(post("/api/internal/account-details/jobs/reconcile"))
+        .andExpect(status().isNoContent());
+
+    assertThat("Unexpected owner email.",
+        accountDetailsRepository.findBySub(EXISTING_SUB).orElseThrow().email(),
+        is(EXISTING_EMAIL));
+    assertThat("Unexpected other email.",
+        accountDetailsRepository.findBySub(NEW_SUB).orElseThrow().email(), nullValue());
   }
 
   @Test

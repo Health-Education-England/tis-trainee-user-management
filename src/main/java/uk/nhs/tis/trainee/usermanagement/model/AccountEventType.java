@@ -25,5 +25,7 @@ package uk.nhs.tis.trainee.usermanagement.model;
  * An enumeration of account event types.
  */
 public enum AccountEventType {
+  ABANDONED_ACCOUNT_DELETED,
+  EMAIL_UPDATE_CONFLICT,
   EMAIL_UPDATED
 }

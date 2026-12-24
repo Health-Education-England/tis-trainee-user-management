@@ -27,7 +27,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_ABANDONED_DELETE;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_ACCOUNT_DELETE;
+import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_EMAIL_CONFLICT;
+import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_EMAIL_DUPLICATES;
+import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_EMAIL_WITHHELD;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_NAME_MFA_RESET;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.METRIC_RESYNC;
 import static uk.nhs.tis.trainee.usermanagement.service.MetricsService.TAG_MFA;
@@ -38,6 +42,7 @@ import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.cumulative.CumulativeCounter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
@@ -73,6 +78,18 @@ class MetricsServiceTest {
     Counter counterResync = new CumulativeCounter(idResync);
     when(meterRegistry.counter(METRIC_RESYNC)).thenReturn(counterResync);
 
+    Meter.Id idAbandoned = new Meter.Id("abandoned", Tags.empty(), null, null, Meter.Type.COUNTER);
+    when(meterRegistry.counter(METRIC_NAME_ABANDONED_DELETE)).thenReturn(
+        new CumulativeCounter(idAbandoned));
+
+    Meter.Id idConflict = new Meter.Id("conflict", Tags.empty(), null, null, Meter.Type.COUNTER);
+    when(meterRegistry.counter(METRIC_NAME_EMAIL_CONFLICT)).thenReturn(
+        new CumulativeCounter(idConflict));
+
+    Meter.Id idWithheld = new Meter.Id("withheld", Tags.empty(), null, null, Meter.Type.COUNTER);
+    when(meterRegistry.counter(METRIC_NAME_EMAIL_WITHHELD)).thenReturn(
+        new CumulativeCounter(idWithheld));
+
     service = new MetricsService(meterRegistry);
   }
 
@@ -98,6 +115,39 @@ class MetricsServiceTest {
     double expected = before + 1;
 
     assertThat("Unexpected Account delete counter.", after, is(expected));
+  }
+
+  @Test
+  void shouldIncrementAbandonedDeleteCounter() {
+    service.incrementAbandonedDeleteCounter();
+
+    assertThat("Unexpected counter.", service.abandonedDeleteCounter.count(), is(1.0));
+  }
+
+  @Test
+  void shouldIncrementEmailConflictCounter() {
+    service.incrementEmailConflictCounter();
+
+    assertThat("Unexpected counter.", service.emailConflictCounter.count(), is(1.0));
+  }
+
+  @Test
+  void shouldIncrementEmailWithheldCounter() {
+    service.incrementEmailWithheldCounter();
+
+    assertThat("Unexpected counter.", service.emailWithheldCounter.count(), is(1.0));
+  }
+
+  @Test
+  void shouldReportLatestDuplicateEmails() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    MetricsService gaugeService = new MetricsService(registry);
+
+    gaugeService.setDuplicateEmails(3);
+    gaugeService.setDuplicateEmails(2);
+
+    assertThat("Unexpected gauge.",
+        registry.get(METRIC_NAME_EMAIL_DUPLICATES).gauge().value(), is(2.0));
   }
 
   @Test

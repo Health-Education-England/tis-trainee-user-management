@@ -22,16 +22,20 @@
 package uk.nhs.tis.trainee.usermanagement.service;
 
 import static uk.nhs.tis.trainee.usermanagement.enumeration.MfaType.NO_MFA;
+import static uk.nhs.tis.trainee.usermanagement.service.AbandonedAccountPolicy.Classification.ABANDONED;
 
 import com.mongodb.bulk.BulkWriteResult;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -76,6 +80,7 @@ public class UserAccountService {
 
   private static final String NO_ACCOUNT = "NO_ACCOUNT";
   private static final Integer MAX_LOGIN_EVENTS = 10;
+  private static final int MAX_RATE_LIMIT_RETRIES = 5;
 
   private static final String ATTRIBUTE_EMAIL = "email";
   private static final String ATTRIBUTE_EMAIL_VERIFIED = "email_verified";
@@ -95,12 +100,14 @@ public class UserAccountService {
   private final AccountEventRepository accountEventRepository;
   private final AccountDetailsRepository accountDetailsRepository;
   private final AccountEventMapper accountEventMapper;
+  private final AbandonedAccountPolicy abandonedAccountPolicy;
 
   UserAccountService(CognitoService cognitoService,
       @Value("${application.aws.cognito.user-pool-id}") String userPoolId,
       EventPublishService eventPublishService, MetricsService metricsService,
       AuditService auditService, AccountEventRepository accountEventRepository,
-      AccountDetailsRepository accountDetailsRepository, AccountEventMapper accountEventMapper) {
+      AccountDetailsRepository accountDetailsRepository, AccountEventMapper accountEventMapper,
+      AbandonedAccountPolicy abandonedAccountPolicy) {
     this.cognitoService = cognitoService;
     this.userPoolId = userPoolId;
     this.eventPublishService = eventPublishService;
@@ -109,6 +116,7 @@ public class UserAccountService {
     this.accountEventRepository = accountEventRepository;
     this.accountDetailsRepository = accountDetailsRepository;
     this.accountEventMapper = accountEventMapper;
+    this.abandonedAccountPolicy = abandonedAccountPolicy;
   }
 
   /**
@@ -137,6 +145,9 @@ public class UserAccountService {
   /**
    * Update the Contact Details for the given user account.
    *
+   * <p>Abandoned accounts holding the new email are deleted. If any other account holds the new
+   * email then the conflict is recorded and no changes are made, as retrying would not help.
+   *
    * @param userId    The ID of the user account.
    * @param newEmail  The new email to be used.
    * @param forenames The new forenames to be used.
@@ -146,44 +157,80 @@ public class UserAccountService {
       String surname) {
     log.info("Updating email to '{}' for user '{}'.", newEmail, userId);
 
-    try {
-      // Verify that the new email is not already used.
-      UserAccountDetailsDto existingUser = cognitoService.getUserDetails(newEmail);
-      String existingUserId = existingUser.getId();
+    List<UserAccountDetailsDto> emailHolders = cognitoService.listUsersByEmail(newEmail);
+    Optional<UserAccountDetailsDto> currentHolder = emailHolders.stream()
+        .filter(holder -> userId.equals(holder.getId()))
+        .findFirst();
 
-      if (existingUserId.equals(userId)) {
-        log.info("The email for this user has not changed, skipping email update.");
-        List<AttributeType> attributeTypes = getModifiedAttributes(existingUser, forenames,
-            surname);
+    if (currentHolder.isPresent()) {
+      log.info("The email for this user has not changed, skipping email update.");
+      List<AttributeType> attributeTypes = getModifiedAttributes(currentHolder.get(), forenames,
+          surname);
 
-        if (attributeTypes.isEmpty()) {
-          log.info("The attributes for user '{}' have not changed, skipping attribute update.",
-              userId);
-        } else {
-          cognitoService.updateAttributes(userId, attributeTypes);
-        }
+      if (attributeTypes.isEmpty()) {
+        log.info("The attributes for user '{}' have not changed, skipping attribute update.",
+            userId);
       } else {
-        String message = String.format("The email '%s' is already in use by user '%s'.", newEmail,
-            existingUserId);
-        throw new IllegalArgumentException(message);
+        cognitoService.updateAttributes(userId, attributeTypes);
       }
-    } catch (UserNotFoundException e) {
-      UserAccountDetailsDto existingUser = getUserAccountDetails(userId);
-      List<AttributeType> attributeTypes = getModifiedAttributes(existingUser, forenames, surname);
-
-      // If an existing user was not found then the new email address can be used.
-      attributeTypes.add(AttributeType.builder().name(ATTRIBUTE_EMAIL).value(newEmail).build());
-      attributeTypes.add(
-          AttributeType.builder().name(ATTRIBUTE_EMAIL_VERIFIED).value("true").build());
-      cognitoService.updateAttributes(userId, attributeTypes);
-
-      String traineeId = existingUser.getTraineeId();
-      String existingEmail = existingUser.getEmail();
-
-      auditService.accountEmailUpdated(userId, traineeId, existingEmail, newEmail);
-      eventPublishService.publishEmailUpdateEvent(userId, traineeId, existingEmail, newEmail);
-      log.info("Successfully updated email to '{}' for user '{}'.", newEmail, userId);
+      return;
     }
+
+    // Throws if the user does not exist, so no other accounts are deleted on their behalf.
+    UserAccountDetailsDto existingUser = cognitoService.getUserDetails(userId);
+    String traineeId = existingUser.getTraineeId();
+
+    if (!releaseEmail(userId, traineeId, newEmail, emailHolders)) {
+      return;
+    }
+
+    List<AttributeType> attributeTypes = getModifiedAttributes(existingUser, forenames, surname);
+    attributeTypes.add(AttributeType.builder().name(ATTRIBUTE_EMAIL).value(newEmail).build());
+    attributeTypes.add(
+        AttributeType.builder().name(ATTRIBUTE_EMAIL_VERIFIED).value("true").build());
+    cognitoService.updateAttributes(userId, attributeTypes);
+
+    String existingEmail = existingUser.getEmail();
+
+    auditService.accountEmailUpdated(userId, traineeId, existingEmail, newEmail);
+    eventPublishService.publishEmailUpdateEvent(userId, traineeId, existingEmail, newEmail);
+    log.info("Successfully updated email to '{}' for user '{}'.", newEmail, userId);
+  }
+
+  /**
+   * Release an email for use by the given user, by deleting any abandoned accounts holding it. No
+   * accounts are deleted unless all holders are abandoned.
+   *
+   * @param userId       The ID of the user the email is needed for.
+   * @param traineeId    The ID of the trainee associated with the user.
+   * @param email        The email to release.
+   * @param emailHolders The other accounts holding the email.
+   * @return Whether the email is available for use.
+   */
+  private boolean releaseEmail(String userId, String traineeId, String email,
+      List<UserAccountDetailsDto> emailHolders) {
+    List<String> conflictingIds = emailHolders.stream()
+        .filter(holder -> abandonedAccountPolicy.classify(holder, false,
+            () -> getLastSuccessfulSignIn(holder.getId())) != ABANDONED)
+        .map(UserAccountDetailsDto::getId)
+        .toList();
+
+    if (!conflictingIds.isEmpty()) {
+      log.warn("Unable to update email for user '{}' with trainee ID '{}', the email '{}' is "
+          + "already in use by {}.", userId, traineeId, email, conflictingIds);
+      metricsService.incrementEmailConflictCounter();
+      conflictingIds.forEach(
+          id -> auditService.emailUpdateConflicted(userId, traineeId, id, email));
+      return false;
+    }
+
+    for (UserAccountDetailsDto holder : emailHolders) {
+      // The holder's details are already known, so avoid fetching them again before deleting.
+      deleteCognitoAccount(holder.getId(), holder);
+      metricsService.incrementAbandonedDeleteCounter();
+      auditService.abandonedAccountDeleted(userId, traineeId, holder.getId(), email);
+    }
+    return true;
   }
 
   /**
@@ -325,6 +372,10 @@ public class UserAccountService {
   /**
    * Identifies the main account out of multiple duplicates.
    *
+   * <p>The main account is the duplicate holding the current email. If several duplicates hold it
+   * then only the verified holder is certain. Other accounts holding the current email, such as
+   * abandoned sign-ups, are ignored as they are not linked to the trainee.
+   *
    * @param traineeId    The ID of the trainee.
    * @param accountIds   The list of identified duplicates.
    * @param currentEmail The current email of the trainee.
@@ -332,21 +383,24 @@ public class UserAccountService {
    */
   private String identifyMainAccount(String traineeId, Set<String> accountIds,
       String currentEmail) {
-    String currentEmailId = null;
+    List<UserAccountDetailsDto> currentEmailAccounts = cognitoService
+        .listUsersByEmail(currentEmail).stream()
+        .filter(holder -> accountIds.contains(holder.getId()))
+        .toList();
 
-    try {
-      UserAccountDetailsDto currentEmailAccount = cognitoService.getUserDetails(currentEmail);
-      currentEmailId = currentEmailAccount.getId();
-    } catch (UserNotFoundException e) {
-      log.info("No existing account found for trainee {} matching current TIS email '{}'.",
-          traineeId, currentEmail);
-    }
+    Optional<String> currentEmailId = currentEmailAccounts.stream()
+        .filter(holder -> currentEmailAccounts.size() == 1 || holder.isEmailVerified())
+        .map(UserAccountDetailsDto::getId)
+        .findFirst();
 
-    if (currentEmailId != null && accountIds.contains(currentEmailId)) {
+    if (currentEmailId.isPresent()) {
       log.info("Found existing account {} for trainee {} matching current TIS email '{}'.",
-          currentEmailId, traineeId, currentEmail);
-      return currentEmailId;
+          currentEmailId.get(), traineeId, currentEmail);
+      return currentEmailId.get();
     }
+
+    log.info("No single existing account found for trainee {} matching current TIS email '{}'.",
+        traineeId, currentEmail);
 
     for (String accountId : accountIds) {
       Instant lastSignIn = getLastSuccessfulSignIn(accountId);
@@ -360,15 +414,20 @@ public class UserAccountService {
   }
 
   /**
-   * Get the last successful sign-in timestamp for a particular user.
+   * Get the last successful sign-in timestamp for a particular user. Rate limited requests are
+   * retried, up to a limit.
    *
    * @param username The username for the account.
    * @return The timestamp of the last successful sign-in, or null if no success found.
+   * @throws TooManyRequestsException If requests are still rate limited after retrying.
    */
   private Instant getLastSuccessfulSignIn(String username) {
     String paginationToken = null;
+    int retries = 0;
+    boolean retry;
 
     do {
+      retry = false;
       AdminListUserAuthEventsRequest listAuthRequest = AdminListUserAuthEventsRequest.builder()
           .userPoolId(userPoolId)
           .username(username)
@@ -378,6 +437,7 @@ public class UserAccountService {
       try {
         AdminListUserAuthEventsResponse result = cognitoService.adminListUserAuthEvents(
             listAuthRequest);
+        retries = 0;
 
         Optional<Instant> lastSignIn = result.authEvents().stream()
             .filter(event -> event.eventType().equals(EventType.SIGN_IN))
@@ -391,6 +451,14 @@ public class UserAccountService {
           paginationToken = result.nextToken();
         }
       } catch (TooManyRequestsException tmre) {
+        if (++retries > MAX_RATE_LIMIT_RETRIES) {
+          log.warn("Cognito requests are still rate limited after {} retries, giving up.",
+              MAX_RATE_LIMIT_RETRIES);
+          throw tmre;
+        }
+
+        // The first page has no token, so must be explicitly retried to avoid reporting no sign-in.
+        retry = true;
         try {
           // Cognito requests are limited to 5 per second.
           log.warn("Cognito requests have exceed the limit.", tmre);
@@ -398,9 +466,10 @@ public class UserAccountService {
         } catch (InterruptedException ie) {
           log.warn("Unable to sleep thread.", ie);
           Thread.currentThread().interrupt();
+          throw tmre;
         }
       }
-    } while (paginationToken != null);
+    } while (retry || paginationToken != null);
 
     return null;
   }
@@ -411,14 +480,26 @@ public class UserAccountService {
    * @param username The username of the user.
    */
   public void deleteCognitoAccount(String username) {
+    UserAccountDetailsDto user = cognitoService.getUserDetails(username, false, true, false);
+    deleteCognitoAccount(username, user);
+  }
+
+  /**
+   * Delete the account for the given user, using already retrieved details for the metrics.
+   *
+   * @param username The username of the user.
+   * @param user     The details of the user.
+   */
+  private void deleteCognitoAccount(String username, UserAccountDetailsDto user) {
     log.info("Deleting the Cognito account for user '{}'.", username);
     AdminDeleteUserRequest request = AdminDeleteUserRequest.builder()
         .userPoolId(userPoolId)
         .username(username)
         .build();
 
-    UserAccountDetailsDto user = cognitoService.getUserDetails(username);
-    MfaType oldMfaType = MfaType.valueOf(user.getMfaStatus());
+    // The MFA type attribute is not set until the email is verified, e.g. unconfirmed sign-ups.
+    String mfaStatus = user.getMfaStatus();
+    MfaType oldMfaType = mfaStatus == null ? NO_MFA : MfaType.valueOf(mfaStatus);
     UserStatusType userStatusType = UserStatusType.valueOf(user.getUserStatus());
     metricsService.incrementDeleteAccountCounter(oldMfaType, userStatusType);
 
@@ -490,7 +571,8 @@ public class UserAccountService {
    * Reconcile the account details in the database with the current state of Cognito. This will get
    * all Cognito users and update the database with their details, creating new records for any
    * users that do not already exist in the database. Any accounts in the database that do not exist
-   * in Cognito will be deleted.
+   * in Cognito will be deleted. Where multiple users hold the same email, only the owner's account
+   * will have the email.
    *
    * <p>Once reconciliation completes successfully, all accounts are published to downstream
    * services. If reconciliation fails then publishing is skipped.
@@ -503,6 +585,10 @@ public class UserAccountService {
 
     int modified = 0;
     int inserted = 0;
+
+    // Tracked across all pages, as the holders of an email may not be on the same page.
+    Map<String, EmailHolder> emailOwners = new HashMap<>();
+    Map<String, Set<String>> duplicateHolders = new HashMap<>();
 
     do {
       ListUsersRequest request = ListUsersRequest.builder()
@@ -528,6 +614,19 @@ public class UserAccountService {
               .surname(attributes.get(ATTRIBUTE_FAMILY_NAME))
               .build())
           .toList();
+
+      for (int i = 0; i < users.size(); i++) {
+        trackEmailHolder(upsertRequests.get(i).email(), EmailHolder.from(users.get(i)),
+            emailOwners, duplicateHolders);
+      }
+
+      // An owner found on a later page will displace the email from the previous owner's account.
+      upsertRequests = upsertRequests.stream()
+          .map(upsert -> isEmpty(upsert.email())
+              || emailOwners.get(upsert.email()).sub().equals(upsert.sub())
+              ? upsert : withoutEmail(upsert))
+          .toList();
+
       BulkWriteResult upsertResult = accountDetailsRepository.bulkUpsertBySub(upsertRequests);
       modified += upsertResult.getModifiedCount();
       inserted += upsertResult.getUpserts().size();
@@ -543,7 +642,86 @@ public class UserAccountService {
             + "total time taken: {}s, modified: {}, inserted: {}, deleted: {}",
         Duration.between(startTime, Instant.now()).toSeconds(), modified, inserted, deleted);
 
+    metricsService.setDuplicateEmails(duplicateHolders.size());
+    log.info("{} emails are held by multiple users: {}", duplicateHolders.size(),
+        duplicateHolders.values());
+
     publishAccountRefresh(null);
+  }
+
+  /**
+   * Track a holder of an email, updating the owner if the holder takes precedence.
+   *
+   * @param email            The email, ignored if null or empty.
+   * @param holder           The user holding the email.
+   * @param emailOwners      The current owner of each email.
+   * @param duplicateHolders The subs of all holders, for each email with multiple holders.
+   */
+  private void trackEmailHolder(String email, EmailHolder holder,
+      Map<String, EmailHolder> emailOwners, Map<String, Set<String>> duplicateHolders) {
+    if (isEmpty(email)) {
+      return;
+    }
+
+    EmailHolder previous = emailOwners.get(email);
+
+    if (previous != null && !previous.sub().equals(holder.sub())) {
+      Set<String> subs = duplicateHolders.computeIfAbsent(email, key -> new TreeSet<>());
+      subs.add(previous.sub());
+      subs.add(holder.sub());
+    }
+
+    if (previous == null || EmailHolder.OWNERSHIP.compare(holder, previous) > 0) {
+      emailOwners.put(email, holder);
+    }
+  }
+
+  /**
+   * Copy an upsert request without the email.
+   *
+   * @param request The request to copy.
+   * @return The request without an email.
+   */
+  private AccountDetailsUpsertRequest withoutEmail(AccountDetailsUpsertRequest request) {
+    return new AccountDetailsUpsertRequest(request.sub(), null, request.traineeId(),
+        request.forename(), request.surname());
+  }
+
+  /**
+   * Check whether an email is null or empty.
+   *
+   * @param email The email to check.
+   * @return Whether the email is null or empty.
+   */
+  private boolean isEmpty(String email) {
+    return email == null || email.isEmpty();
+  }
+
+  /**
+   * Get the email to store for the given user, which is only populated if they own the email.
+   *
+   * @param sub         The sub of the user.
+   * @param userDetails The details of the user.
+   * @return The email, or null if it is owned by another user.
+   */
+  private String getOwnedEmail(String sub, UserAccountDetailsDto userDetails) {
+    String email = userDetails.getEmail();
+
+    // Cognito only allows a single verified holder, so no lookup is needed when verified.
+    if (isEmpty(email) || userDetails.isEmailVerified()) {
+      return email;
+    }
+
+    String ownerSub = EmailHolder.from(cognitoService.getUser(email)).sub();
+
+    if (sub.equals(ownerSub)) {
+      return email;
+    }
+
+    log.info("Email held by user '{}' is owned by user '{}', storing without an email.", sub,
+        ownerSub);
+    metricsService.incrementEmailWithheldCounter();
+    return null;
   }
 
   /**
@@ -564,7 +742,8 @@ public class UserAccountService {
         });
         accountDetailsRepository.deleteBySub(sub);
       }
-      case "AdminCreateUser", "SignUp", "AdminUpdateUserAttributes", "UpdateUserAttributes" -> {
+      case "AdminCreateUser", "SignUp", "ConfirmSignUp", "AdminUpdateUserAttributes",
+          "UpdateUserAttributes" -> {
         UserAccountDetailsDto userDetails = cognitoService.getUserDetails(sub, false, false);
 
         // Accounts which had their email reassigned are only published once the upsert has been
@@ -572,7 +751,7 @@ public class UserAccountService {
         AccountDetailsUpsertResult result = accountDetailsRepository.upsertBySub(
             AccountDetailsUpsertRequest.builder()
                 .sub(sub)
-                .email(userDetails.getEmail())
+                .email(getOwnedEmail(sub, userDetails))
                 .traineeId(userDetails.getTraineeId())
                 .forename(userDetails.getForenames())
                 .surname(userDetails.getSurname())
